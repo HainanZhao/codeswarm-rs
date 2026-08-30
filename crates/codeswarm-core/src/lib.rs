@@ -103,7 +103,36 @@ pub enum TerminalEvent {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum RosterUpdate {
+    Added {
+        slot: RosterSlot,
+        name: String,
+        identity: String,
+    },
+    Reloaded {
+        slot: RosterSlot,
+    },
+    Dropped {
+        slot: RosterSlot,
+    },
+    Promoted {
+        from: RosterSlot,
+    },
+    Swapped {
+        first: RosterSlot,
+        second: RosterSlot,
+    },
+    Rejected {
+        action: String,
+        detail: String,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum AgentEvent {
+    RosterUpdated {
+        update: RosterUpdate,
+    },
     Ready {
         slot: RosterSlot,
         capabilities: AgentCapabilities,
@@ -214,6 +243,7 @@ impl SessionState {
 /// never performed in the reducer.
 pub fn reduce(state: &mut SessionState, event: AgentEvent) -> Vec<Effect> {
     match event {
+        AgentEvent::RosterUpdated { .. } => vec![Effect::Render],
         AgentEvent::Ready { slot, capabilities } => {
             if let Some(agent) = state.slots.get_mut(slot) {
                 agent.capabilities = capabilities;

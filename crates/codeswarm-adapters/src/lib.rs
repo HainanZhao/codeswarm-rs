@@ -16,8 +16,8 @@ use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use codeswarm_core::{
     AgentCapabilities, AgentCommand, AgentEvent, Effect, EventLog, Mode, PermissionAnswer,
-    PermissionRequest, RosterSlot, SessionState, TerminalEvent, ToolStatus, ToolUpdate,
-    UsageUpdate,
+    PermissionRequest, RosterSlot, RosterUpdate, SessionState, TerminalEvent, ToolStatus,
+    ToolUpdate, UsageUpdate,
     persistence::{BufferedSessionMetadataStore, SessionMetadata},
     reduce,
     relay::{
@@ -414,6 +414,7 @@ impl std::fmt::Debug for SlotMappedAdapter {
 
 fn map_event_slot(event: AgentEvent, slot: RosterSlot) -> AgentEvent {
     match event {
+        AgentEvent::RosterUpdated { update } => AgentEvent::RosterUpdated { update },
         AgentEvent::Ready { capabilities, .. } => AgentEvent::Ready { slot, capabilities },
         AgentEvent::ModesReplaced {
             modes,
@@ -672,6 +673,8 @@ pub struct RelayHost {
     introduced: Vec<bool>,
     roster_names: Vec<String>,
     roster_identities: Vec<String>,
+    roster_launch_specs: Vec<(String, String)>,
+    desired_policy: String,
     metadata_writer: Option<BufferedSessionMetadataStore>,
     metadata_workspace: Option<String>,
     dispatches: Vec<(RosterSlot, String)>,
@@ -688,10 +691,26 @@ pub struct RelayCancellation {
     notify: Arc<Notify>,
 }
 
+/// A permission response delivered while a relay turn is still streaming.
+///
+/// Relay turns own the active adapter mutably, so permission answers must be
+/// consumed inside that turn rather than deferred by the outer coordinator.
+#[derive(Debug)]
+pub struct RelayPermissionAnswer {
+    pub slot: RosterSlot,
+    pub request_id: String,
+    pub answer: PermissionAnswer,
+}
+
 #[cfg(test)]
-const CANCEL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(10);
+const CANCEL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
 #[cfg(not(test))]
-const CANCEL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const CANCEL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[cfg(test)]
+const CANCEL_SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(20);
+#[cfg(not(test))]
+const CANCEL_SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Bound third-party cancellation hooks so a broken adapter cannot freeze the
 /// terminal control loop.  Native and ACP adapters normally return promptly;
@@ -701,6 +720,104 @@ async fn cancel_with_timeout(host: &mut AdapterHost) -> AdapterResult<bool> {
     tokio::time::timeout(CANCEL_TIMEOUT, host.cancel())
         .await
         .map_err(|_| AdapterError::Transport("adapter cancellation timed out".into()))?
+}
+
+fn canonical_policy_id(policy: &str) -> &str {
+    match policy {
+        "plan" => "codeswarm:mode:plan",
+        "default" | "manual" => "codeswarm:mode:manual",
+        "accept-edits" => "codeswarm:mode:accept-edits",
+        "full-access" | "auto" | "autopilot" => "codeswarm:mode:full-access",
+        other => other,
+    }
+}
+
+async fn apply_policy_to_host(host: &mut AdapterHost, policy: &str) -> AdapterResult<()> {
+    if !host.adapter().capabilities().supports_modes {
+        return Ok(());
+    }
+    let policy_id = canonical_policy_id(policy);
+    let slot = host.adapter().slot();
+    let advertised = host
+        .state
+        .slots
+        .get(slot)
+        .map(|agent| agent.modes.as_slice())
+        .unwrap_or_default();
+    let native = if advertised.is_empty() {
+        match policy_id {
+            "codeswarm:mode:plan" => "plan".into(),
+            "codeswarm:mode:manual" => "default".into(),
+            "codeswarm:mode:accept-edits" => "accept-edits".into(),
+            "codeswarm:mode:full-access" => "full-access".into(),
+            other => other.into(),
+        }
+    } else {
+        codeswarm_core::policy::resolve(policy_id, advertised)
+            .map(|mode| mode.id)
+            .ok_or(AdapterError::Unsupported(
+                "desired policy is unavailable for adapter",
+            ))?
+    };
+    host.set_mode(native).await
+}
+
+async fn refresh_mode_catalog(
+    host: &mut AdapterHost,
+    event_sink: &Option<Arc<dyn Fn(AgentEvent) + Send + Sync>>,
+) -> AdapterResult<bool> {
+    if !host.adapter().capabilities().supports_modes {
+        return Ok(false);
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let mut ready_seen = false;
+        loop {
+            let update = host.next_update().await.ok_or_else(|| {
+                AdapterError::Transport("adapter ended before advertising modes".into())
+            })??;
+            let catalog_ready = matches!(update.event, AgentEvent::ModesReplaced { .. });
+            ready_seen |= matches!(update.event, AgentEvent::Ready { .. });
+            if let Some(sink) = event_sink {
+                sink(update.event);
+            }
+            if catalog_ready {
+                return Ok(ready_seen);
+            }
+        }
+    })
+    .await
+    .map_err(|_| AdapterError::Transport("adapter mode catalog timed out".into()))?
+}
+
+async fn refresh_adapter_startup(
+    host: &mut AdapterHost,
+    event_sink: &Option<Arc<dyn Fn(AgentEvent) + Send + Sync>>,
+) -> AdapterResult<()> {
+    let ready_seen = refresh_mode_catalog(host, event_sink).await?;
+    if ready_seen || !matches!(host.adapter().protocol(), "native" | "acp") {
+        return Ok(());
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let update = host.next_update().await.ok_or_else(|| {
+                AdapterError::Transport("adapter ended before becoming ready".into())
+            })??;
+            let ready = matches!(update.event, AgentEvent::Ready { .. });
+            if let Some(sink) = event_sink {
+                sink(update.event);
+            }
+            if ready {
+                return Ok(());
+            }
+        }
+    })
+    .await
+    .map_err(|_| AdapterError::Transport("adapter ready handshake timed out".into()))?
+}
+
+fn public_context_speaker(name: &str) -> String {
+    let now = time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+    format!("{name} {:02}:{:02}", now.hour(), now.minute())
 }
 
 impl RelayCancellation {
@@ -742,6 +859,8 @@ impl RelayHost {
                 .iter()
                 .map(|host| host.adapter().display_name())
                 .collect(),
+            roster_launch_specs: Vec::new(),
+            desired_policy: codeswarm_core::policy::DEFAULT_POLICY_ID.into(),
             metadata_writer: None,
             metadata_workspace: None,
             hosts,
@@ -779,6 +898,12 @@ impl RelayHost {
         }
     }
 
+    pub fn set_roster_launch_specs(&mut self, specs: Vec<(String, String)>) {
+        if specs.len() == self.hosts.len() {
+            self.roster_launch_specs = specs;
+        }
+    }
+
     /// Attach a background metadata writer. Runtime changes enqueue complete
     /// snapshots; no metadata filesystem work runs on the terminal thread.
     pub fn set_session_metadata_writer(&mut self, writer: BufferedSessionMetadataStore) {
@@ -792,7 +917,14 @@ impl RelayHost {
     /// Build the Python-compatible flattened session metadata snapshot for the
     /// current active roster and owner.
     pub fn session_metadata(&self) -> SessionMetadata {
-        let active = self.relay.active_slots().collect::<Vec<_>>();
+        let mut active = self.relay.active_slots().collect::<Vec<_>>();
+        // Slot zero owns the provider-backed session even after a crash has
+        // tombstoned it for dispatch. Keep that identity in the resumable
+        // snapshot; otherwise peer identities and owner session fields refer
+        // to different agents.
+        if !self.hosts.is_empty() && !active.contains(&0) {
+            active.insert(0, 0);
+        }
         let identities = active
             .iter()
             .filter_map(|slot| self.roster_identities.get(*slot))
@@ -804,6 +936,20 @@ impl RelayHost {
             data.insert("cwd".into(), serde_json::Value::String(workspace.clone()));
         }
         data.insert("roster".into(), serde_json::json!(identities));
+        if self.roster_launch_specs.len() == self.hosts.len() {
+            data.insert(
+                "roster_launch_specs".into(),
+                serde_json::Value::Array(
+                    active
+                        .iter()
+                        .filter_map(|slot| self.roster_launch_specs.get(*slot))
+                        .map(|(protocol, command)| {
+                            serde_json::json!({"protocol": protocol, "command": command})
+                        })
+                        .collect(),
+                ),
+            );
+        }
         if let Some(owner) = owner {
             let owner_identity = self
                 .roster_identities
@@ -884,6 +1030,7 @@ impl RelayHost {
     }
 
     pub async fn start(&mut self) -> AdapterResult<()> {
+        let event_sink = self.event_sink.clone();
         for index in 0..self.hosts.len() {
             if let Err(error) = self.hosts[index].start().await {
                 // The adapter that reported the failure may have allocated a
@@ -897,8 +1044,24 @@ impl RelayHost {
                 }
                 return Err(error);
             }
+            if let Err(error) = refresh_adapter_startup(&mut self.hosts[index], &event_sink).await {
+                let _ = self.hosts[index].stop().await;
+                for host in &mut self.hosts[..index] {
+                    let _ = host.stop().await;
+                }
+                return Err(error);
+            }
         }
-        self.queue_session_metadata()?;
+        if let Err(error) = self
+            .set_policy(codeswarm_core::policy::DEFAULT_POLICY_ID.into())
+            .await
+        {
+            for host in &mut self.hosts {
+                let _ = host.stop().await;
+            }
+            return Err(error);
+        }
+        let _ = self.queue_session_metadata();
         Ok(())
     }
 
@@ -960,7 +1123,11 @@ impl RelayHost {
     /// Apply one semantic mode to every active adapter that advertises mode
     /// support. Native adapters may translate the policy to their own IDs.
     pub async fn set_mode(&mut self, mode: String) -> AdapterResult<()> {
-        for host in &mut self.hosts {
+        let active = self.relay.active_slots().collect::<Vec<_>>();
+        for slot in active {
+            let Some(host) = self.hosts.get_mut(slot) else {
+                continue;
+            };
             if host.adapter().capabilities().supports_modes {
                 host.set_mode(mode.clone()).await?;
             }
@@ -972,49 +1139,45 @@ impl RelayHost {
     /// advertised native mode, falling back to conventional IDs before the
     /// first catalog update arrives.
     pub async fn set_policy(&mut self, policy: String) -> AdapterResult<()> {
-        let policy_id = match policy.as_str() {
-            "plan" => "codeswarm:mode:plan",
-            "default" | "manual" => "codeswarm:mode:manual",
-            "accept-edits" => "codeswarm:mode:accept-edits",
-            "full-access" | "auto" | "autopilot" => "codeswarm:mode:full-access",
-            _ => policy.as_str(),
-        };
-        for host in &mut self.hosts {
-            if !host.adapter().capabilities().supports_modes {
+        self.desired_policy = canonical_policy_id(&policy).to_owned();
+        let desired_policy = self.desired_policy.clone();
+        let mut first_error = None;
+        let active = self.relay.active_slots().collect::<Vec<_>>();
+        for active_slot in active {
+            let Some(host) = self.hosts.get_mut(active_slot) else {
                 continue;
+            };
+            if let Err(error) = apply_policy_to_host(host, &desired_policy).await
+                && first_error.is_none()
+            {
+                first_error = Some(error);
             }
-            let slot = host.adapter().slot();
-            let native = host
-                .state
-                .slots
-                .get(slot)
-                .and_then(|agent| codeswarm_core::policy::resolve(policy_id, &agent.modes))
-                .map(|mode| mode.id)
-                .unwrap_or_else(|| match policy_id {
-                    "codeswarm:mode:plan" => "plan".into(),
-                    "codeswarm:mode:manual" => "default".into(),
-                    "codeswarm:mode:accept-edits" => "accept-edits".into(),
-                    "codeswarm:mode:full-access" => "full-access".into(),
-                    other => other.into(),
-                });
-            host.set_mode(native).await?;
         }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 
     pub async fn reload(&mut self, slot: RosterSlot) -> AdapterResult<()> {
+        let desired_policy = self.desired_policy.clone();
+        let event_sink = self.event_sink.clone();
         let host = self
             .hosts
             .get_mut(slot)
             .ok_or_else(|| AdapterError::Transport("reload target is missing".into()))?;
         host.reload().await?;
+        refresh_adapter_startup(host, &event_sink).await?;
+        apply_policy_to_host(host, &desired_policy).await?;
         if let Some(introduced) = self.introduced.get_mut(slot) {
             *introduced = false;
         }
         self.relay
             .reactivate(slot)
             .map_err(|error| AdapterError::Transport(error.into()))?;
-        self.queue_session_metadata()?;
+        let _ = self.queue_session_metadata();
+        if let Some(sink) = &self.event_sink {
+            sink(AgentEvent::RosterUpdated {
+                update: RosterUpdate::Reloaded { slot },
+            });
+        }
         Ok(())
     }
 
@@ -1025,7 +1188,7 @@ impl RelayHost {
         self.relay
             .drop_agent(slot)
             .map_err(|error| AdapterError::Transport(error.into()))?;
-        let stop_result = if let Some(host) = self.hosts.get_mut(slot) {
+        let _stop_result = if let Some(host) = self.hosts.get_mut(slot) {
             host.stop().await
         } else {
             Ok(())
@@ -1033,9 +1196,13 @@ impl RelayHost {
         // Persist the tombstone even when a third-party process reports a
         // shutdown error; otherwise the next launch can resurrect a slot the
         // user explicitly removed.
-        let metadata_result = self.queue_session_metadata();
-        stop_result?;
-        metadata_result
+        let _ = self.queue_session_metadata();
+        if let Some(sink) = &self.event_sink {
+            sink(AgentEvent::RosterUpdated {
+                update: RosterUpdate::Dropped { slot },
+            });
+        }
+        Ok(())
     }
 
     /// Start and append a new adapter in the next stable roster slot. The
@@ -1045,6 +1212,8 @@ impl RelayHost {
         &mut self,
         mut host: AdapterHost,
         name: impl Into<String>,
+        identity: impl Into<String>,
+        command: impl Into<String>,
     ) -> AdapterResult<RosterSlot> {
         let slot = self.hosts.len();
         if host.adapter().slot() != slot {
@@ -1056,15 +1225,33 @@ impl RelayHost {
             let _ = host.stop().await;
             return Err(error);
         }
+        if let Err(error) = refresh_adapter_startup(&mut host, &self.event_sink).await {
+            let _ = host.stop().await;
+            return Err(error);
+        }
+        if let Err(error) = apply_policy_to_host(&mut host, &self.desired_policy).await {
+            let _ = host.stop().await;
+            return Err(error);
+        }
         let capabilities = host.adapter().capabilities();
         self.hosts.push(host);
         self.relay.add_agent();
         self.introduced.push(false);
-        self.roster_names.push(name.into());
-        self.roster_identities
-            .push(self.roster_names.last().cloned().unwrap_or_default());
-        self.queue_session_metadata()?;
+        let name = name.into();
+        let identity = identity.into();
+        self.roster_names.push(name.clone());
+        self.roster_identities.push(identity.clone());
+        self.roster_launch_specs
+            .push((self.hosts[slot].adapter().protocol().into(), command.into()));
+        let _ = self.queue_session_metadata();
         if let Some(sink) = &self.event_sink {
+            sink(AgentEvent::RosterUpdated {
+                update: RosterUpdate::Added {
+                    slot,
+                    name,
+                    identity,
+                },
+            });
             sink(AgentEvent::Ready { slot, capabilities });
         }
         Ok(slot)
@@ -1101,15 +1288,21 @@ impl RelayHost {
         self.hosts.insert(slot, old_owner);
         self.roster_names.swap(0, slot);
         self.roster_identities.swap(0, slot);
+        if self.roster_launch_specs.len() == self.hosts.len() {
+            self.roster_launch_specs.swap(0, slot);
+        }
         self.introduced[0] = false;
         self.introduced[slot] = false;
         if let Some(sink) = &self.event_sink {
+            sink(AgentEvent::RosterUpdated {
+                update: RosterUpdate::Promoted { from: slot },
+            });
             sink(AgentEvent::Ready {
                 slot: 0,
                 capabilities: self.hosts[0].adapter().capabilities(),
             });
         }
-        self.queue_session_metadata()?;
+        let _ = self.queue_session_metadata();
         Ok(())
     }
 
@@ -1134,8 +1327,14 @@ impl RelayHost {
         self.hosts.insert(high, low_host.remap(high));
         self.roster_names.swap(first, second);
         self.roster_identities.swap(first, second);
+        if self.roster_launch_specs.len() == self.hosts.len() {
+            self.roster_launch_specs.swap(first, second);
+        }
         self.introduced.swap(first, second);
         if let Some(sink) = &self.event_sink {
+            sink(AgentEvent::RosterUpdated {
+                update: RosterUpdate::Swapped { first, second },
+            });
             sink(AgentEvent::Ready {
                 slot: first,
                 capabilities: self.hosts[first].adapter().capabilities(),
@@ -1145,7 +1344,7 @@ impl RelayHost {
                 capabilities: self.hosts[second].adapter().capabilities(),
             });
         }
-        self.queue_session_metadata()?;
+        let _ = self.queue_session_metadata();
         Ok(())
     }
 
@@ -1180,7 +1379,25 @@ impl RelayHost {
         task: impl Into<String>,
         first_slot: RosterSlot,
     ) -> AdapterResult<RelayDecision> {
-        let task = task.into();
+        self.run_turn_inner(task.into(), first_slot, None).await
+    }
+
+    pub async fn run_turn_with_permissions(
+        &mut self,
+        task: impl Into<String>,
+        first_slot: RosterSlot,
+        permissions: &mut tokio::sync::mpsc::UnboundedReceiver<RelayPermissionAnswer>,
+    ) -> AdapterResult<RelayDecision> {
+        self.run_turn_inner(task.into(), first_slot, Some(permissions))
+            .await
+    }
+
+    async fn run_turn_inner(
+        &mut self,
+        task: String,
+        first_slot: RosterSlot,
+        mut permissions: Option<&mut tokio::sync::mpsc::UnboundedReceiver<RelayPermissionAnswer>>,
+    ) -> AdapterResult<RelayDecision> {
         if self.relay.shared_task().is_none() {
             self.relay.set_shared_task(task.clone());
         }
@@ -1194,38 +1411,51 @@ impl RelayHost {
         else {
             return Ok(decision);
         };
+        let speaker_name = self
+            .roster_names
+            .get(*slot)
+            .cloned()
+            .unwrap_or_else(|| self.hosts[*slot].adapter().display_name());
         let unseen = self.relay.unseen_context(*slot);
+        // A non-direct prompt with text is a new public human turn. Record it
+        // after collecting the recipient's existing unseen context so that
+        // the selected agent receives the prompt once, while every peer gets
+        // it through the shared journal on its next turn. Recording before
+        // adapter I/O also preserves the job when the selected turn is
+        // cancelled.
+        if !*direct && !prompt.trim().is_empty() {
+            self.relay
+                .record_public(public_context_speaker("User"), prompt.clone());
+        }
         let prompt = if unseen.is_empty() {
             prompt.clone()
         } else {
             format!("{prompt}\n\nPublic updates:\n{unseen}")
         };
         let introduction = if !self.introduced.get(*slot).copied().unwrap_or(false) {
-            let self_name = self
-                .roster_names
-                .get(*slot)
-                .cloned()
-                .unwrap_or_else(|| self.hosts[*slot].adapter().display_name());
-            let collaborators = self
+            let self_name = speaker_name.clone();
+            let roster = self
                 .relay
                 .active_slots()
-                .filter(|candidate| candidate != slot)
                 .map(|candidate| {
-                    self.roster_names
+                    let name = self
+                        .roster_names
                         .get(candidate)
                         .cloned()
-                        .unwrap_or_else(|| self.hosts[candidate].adapter().display_name())
+                        .unwrap_or_else(|| self.hosts[candidate].adapter().display_name());
+                    let role = match (candidate == 0, candidate == *slot) {
+                        (true, true) => " — you, session owner",
+                        (true, false) => " — session owner",
+                        (false, true) => " — you",
+                        (false, false) => "",
+                    };
+                    format!("{}. {name}{role}", candidate.saturating_add(1))
                 })
                 .collect::<Vec<_>>();
-            let collaborators = if collaborators.is_empty() {
-                "none".to_owned()
-            } else {
-                collaborators.join(", ")
-            };
             format!(
-                "You are {self_name}, roster agent {}. Your active collaborators are {collaborators}.\n\
-                 Treat the user request as the shared task and pass useful context to the next agent.",
-                slot.saturating_add(1)
+                "You are {self_name}.\nCodeSwarm roster (ordered):\n{}\n\
+                 Turns relay sequentially through this roster. Treat the user request as the shared task; use timestamped public updates as conversation context.",
+                roster.join("\n")
             )
         } else {
             String::new()
@@ -1261,7 +1491,17 @@ impl RelayHost {
         let mut emitted_text = 0usize;
         loop {
             if self.cancel_requested.swap(false, Ordering::AcqRel) {
-                let _ = cancel_with_timeout(host).await?;
+                if let Err(error) = cancel_with_timeout(host).await {
+                    report_relay_failure(
+                        &mut self.relay,
+                        &event_sink,
+                        *slot,
+                        true,
+                        error.to_string(),
+                    );
+                    let _ = self.queue_session_metadata();
+                    return Err(error);
+                }
                 return Err(AdapterError::Transport("relay turn cancelled".into()));
             }
             let update = tokio::select! {
@@ -1295,9 +1535,37 @@ impl RelayHost {
                     if !self.cancel_requested.swap(false, Ordering::AcqRel) {
                         continue;
                     }
-                    let _ = cancel_with_timeout(host).await?;
+                    if let Err(error) = cancel_with_timeout(host).await {
+                        report_relay_failure(
+                            &mut self.relay,
+                            &event_sink,
+                            *slot,
+                            true,
+                            error.to_string(),
+                        );
+                        let _ = self.queue_session_metadata();
+                        return Err(error);
+                    }
                     return Err(AdapterError::Transport("relay turn cancelled".into()));
-                }
+                },
+                permission = async {
+                    match permissions.as_mut() {
+                        Some(receiver) => receiver.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let Some(permission) = permission else {
+                        permissions = None;
+                        continue;
+                    };
+                    if permission.slot != *slot {
+                        return Err(AdapterError::Transport(
+                            "permission response targets an inactive relay slot".into(),
+                        ));
+                    }
+                    host.answer_permission(permission.request_id, permission.answer).await?;
+                    continue;
+                },
             };
             match &update.event {
                 AgentEvent::Text { text, .. } => response.push_str(text),
@@ -1376,7 +1644,8 @@ impl RelayHost {
             });
         }
         if !*direct && !response.is_empty() {
-            self.relay.record_public(format!("Agent {slot}"), response);
+            self.relay
+                .record_public(public_context_speaker(&speaker_name), response);
         }
         self.relay.mark_context_seen(*slot);
         self.relay.finish(*slot, *direct, accepted_stop);
@@ -1494,6 +1763,7 @@ pub struct AgyAdapter {
     cwd: PathBuf,
     command: String,
     mode: String,
+    mode_policy: String,
     session_id: Option<String>,
     child: Option<Child>,
     sender: mpsc::Sender<AdapterResult<AgentEvent>>,
@@ -1513,6 +1783,7 @@ impl AgyAdapter {
             cwd,
             command: command.into(),
             mode: "default".into(),
+            mode_policy: "agy:full-access".into(),
             session_id: None,
             child: None,
             sender,
@@ -1536,8 +1807,12 @@ impl AgyAdapter {
     fn modes() -> Vec<Mode> {
         vec![
             Mode {
-                id: "default".into(),
-                label: "Agent Default".into(),
+                id: "agy:full-access".into(),
+                label: "Auto pilot".into(),
+            },
+            Mode {
+                id: "agy:manual".into(),
+                label: "Manual".into(),
             },
             Mode {
                 id: "accept-edits".into(),
@@ -1589,7 +1864,7 @@ impl AgentAdapter for AgyAdapter {
         self.emit(Ok(AgentEvent::ModesReplaced {
             slot: self.slot,
             modes: Self::modes(),
-            current_mode: Some(self.mode.clone()),
+            current_mode: Some(self.mode_policy.clone()),
         }))
         .await;
         Ok(())
@@ -1768,7 +2043,7 @@ impl AgentAdapter for AgyAdapter {
         // kill keeps repeated prompts from accumulating zombies, especially
         // when cancellation happens before the stream reader observes EOF.
         terminate_child(&mut child).await?;
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let _ = tokio::time::timeout(CANCEL_SETTLE_TIMEOUT, async {
             while let Some(event) = self.receiver.recv().await {
                 if matches!(
                     event,
@@ -1791,23 +2066,27 @@ impl AgentAdapter for AgyAdapter {
     }
 
     async fn set_mode(&mut self, mode: String) -> AdapterResult<()> {
-        let mode = match mode.as_str() {
+        let (mode, mode_policy) = match mode.as_str() {
             "full-access" | "codeswarm:mode:full-access" | "auto" | "autopilot" => {
-                "default".to_owned()
+                ("default".to_owned(), "agy:full-access".to_owned())
             }
-            "codeswarm:mode:plan" | "readonly" => "plan".to_owned(),
-            "codeswarm:mode:accept-edits" | "acceptedits" => "accept-edits".to_owned(),
-            "codeswarm:mode:manual" | "manual" | "ask" => "default".to_owned(),
-            _ => mode,
+            "codeswarm:mode:plan" | "readonly" | "plan" => ("plan".to_owned(), "plan".to_owned()),
+            "codeswarm:mode:accept-edits" | "acceptedits" | "accept-edits" => {
+                ("accept-edits".to_owned(), "accept-edits".to_owned())
+            }
+            "codeswarm:mode:manual" | "manual" | "ask" | "default" => {
+                ("default".to_owned(), "agy:manual".to_owned())
+            }
+            "agy:full-access" => ("default".to_owned(), "agy:full-access".to_owned()),
+            "agy:manual" => ("default".to_owned(), "agy:manual".to_owned()),
+            _ => return Err(AdapterError::Unsupported("requested Agy mode")),
         };
-        if !Self::modes().iter().any(|candidate| candidate.id == mode) {
-            return Err(AdapterError::Unsupported("requested Agy mode"));
-        }
-        self.mode = mode.clone();
+        self.mode = mode;
+        self.mode_policy = mode_policy.clone();
         self.emit(Ok(AgentEvent::ModesReplaced {
             slot: self.slot,
             modes: Self::modes(),
-            current_mode: Some(mode),
+            current_mode: Some(mode_policy),
         }))
         .await;
         Ok(())
@@ -1921,6 +2200,7 @@ pub struct AcpAdapter {
     child: Option<Child>,
     reader: Option<BufReader<ChildStdout>>,
     capabilities: AgentCapabilities,
+    modes: Vec<Mode>,
     session_id: Option<String>,
     next_request_id: u64,
     prompt_request_id: Option<u64>,
@@ -1945,6 +2225,7 @@ impl AcpAdapter {
             child: None,
             reader: None,
             capabilities: AgentCapabilities::default(),
+            modes: Vec::new(),
             session_id: None,
             next_request_id: 1,
             prompt_request_id: None,
@@ -2550,12 +2831,7 @@ impl AcpAdapter {
             }
             session
         };
-        let supports_modes = session
-            .get("modes")
-            .and_then(|modes| modes.get("availableModes"))
-            .and_then(Value::as_array)
-            .is_some();
-        self.capabilities.supports_modes = supports_modes;
+        self.capabilities.supports_modes = false;
         if let Some(modes) = session.get("modes") {
             let available = modes
                 .get("availableModes")
@@ -2572,6 +2848,8 @@ impl AcpAdapter {
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
+            self.modes = available.clone();
+            self.capabilities.supports_modes = !available.is_empty();
             self.queued_events.push_back(Ok(AgentEvent::ModesReplaced {
                 slot: self.slot,
                 modes: available,
@@ -2712,7 +2990,7 @@ impl AgentAdapter for AcpAdapter {
             "params": {"sessionId": session_id, "_meta": {}},
         }))
         .await?;
-        let settled = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let settled = tokio::time::timeout(CANCEL_SETTLE_TIMEOUT, async {
             loop {
                 match <Self as AgentAdapter>::next_event(self).await {
                     Some(Ok(AgentEvent::TurnComplete { .. })) | None => break,
@@ -2763,12 +3041,26 @@ impl AgentAdapter for AcpAdapter {
             .session_id
             .as_ref()
             .ok_or_else(|| AdapterError::Transport("ACP session is not initialized".into()))?;
+        let policy = match mode.as_str() {
+            "plan" => "codeswarm:mode:plan",
+            "default" | "manual" => "codeswarm:mode:manual",
+            "accept-edits" => "codeswarm:mode:accept-edits",
+            "full-access" | "auto" | "autopilot" => "codeswarm:mode:full-access",
+            other => other,
+        };
+        let native_mode = codeswarm_core::policy::resolve(policy, &self.modes)
+            .map(|mode| mode.id)
+            .unwrap_or(mode);
         let _ = self
             .request(
                 "session/set_mode",
-                serde_json::json!({"sessionId": session_id, "modeId": mode}),
+                serde_json::json!({"sessionId": session_id, "modeId": native_mode.clone()}),
             )
             .await?;
+        self.queued_events.push_back(Ok(AgentEvent::ModeUpdated {
+            slot: self.slot,
+            current_mode: native_mode,
+        }));
         Ok(())
     }
 
@@ -2777,7 +3069,11 @@ impl AgentAdapter for AcpAdapter {
         // session handle. A reload is different from a final shutdown: ACP
         // peers advertising `loadSession` must receive the prior ID so the
         // replacement process can resume the same conversation.
-        let session_id = self.session_id.clone();
+        let session_id = self
+            .capabilities
+            .supports_session_load
+            .then(|| self.session_id.clone())
+            .flatten();
         self.stop().await?;
         self.session_id = session_id.clone();
         let result = self.start().await;
@@ -3116,13 +3412,13 @@ mod tests {
     use async_trait::async_trait;
     use codeswarm_core::TerminalEvent;
     use codeswarm_core::{
-        AgentCapabilities, AgentEvent, EventLog, PermissionAnswer, ToolStatus,
+        AgentCapabilities, AgentEvent, EventLog, Mode, PermissionAnswer, ToolStatus,
         persistence::SessionMetadataStore,
         relay::{DEFAULT_STOP_ACKNOWLEDGMENT, RelayDecision, STOP_TOKEN},
     };
     use serde_json::Value;
     use std::sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     };
 
@@ -3241,6 +3537,84 @@ mod tests {
         hang_on_cancel: bool,
     }
 
+    #[derive(Debug)]
+    struct PermissionBlockingAdapter {
+        slot: usize,
+        phase: u8,
+    }
+
+    #[async_trait]
+    impl AgentAdapter for PermissionBlockingAdapter {
+        fn slot(&self) -> usize {
+            self.slot
+        }
+
+        fn capabilities(&self) -> AgentCapabilities {
+            AgentCapabilities {
+                supports_permissions: true,
+                ..AgentCapabilities::default()
+            }
+        }
+
+        async fn start(&mut self) -> super::AdapterResult<()> {
+            Ok(())
+        }
+
+        async fn send_prompt(&mut self, _prompt: String) -> super::AdapterResult<()> {
+            Ok(())
+        }
+
+        async fn cancel(&mut self) -> super::AdapterResult<bool> {
+            Ok(true)
+        }
+
+        async fn answer_permission(
+            &mut self,
+            request_id: String,
+            answer: PermissionAnswer,
+        ) -> super::AdapterResult<()> {
+            if self.phase != 1 || request_id != "permission-1" {
+                return Err(super::AdapterError::Protocol(
+                    "unexpected permission response".into(),
+                ));
+            }
+            assert!(matches!(answer, PermissionAnswer::Selected { .. }));
+            self.phase = 2;
+            Ok(())
+        }
+
+        async fn set_mode(&mut self, _mode: String) -> super::AdapterResult<()> {
+            Ok(())
+        }
+
+        async fn reload(&mut self) -> super::AdapterResult<()> {
+            Ok(())
+        }
+
+        async fn stop(&mut self) -> super::AdapterResult<()> {
+            Ok(())
+        }
+
+        async fn next_event(&mut self) -> Option<super::AdapterResult<AgentEvent>> {
+            match self.phase {
+                0 => {
+                    self.phase = 1;
+                    Some(Ok(AgentEvent::Permission {
+                        slot: self.slot,
+                        request: codeswarm_core::PermissionRequest {
+                            id: "permission-1".into(),
+                            title: "Allow?".into(),
+                            options: vec!["Allow".into()],
+                            option_ids: vec!["allow".into()],
+                        },
+                    }))
+                }
+                1 => std::future::pending().await,
+                _ => Some(Ok(AgentEvent::TurnComplete { slot: self.slot })),
+            }
+        }
+    }
+
     #[async_trait]
     impl AgentAdapter for PendingAdapter {
         fn slot(&self) -> usize {
@@ -3299,6 +3673,172 @@ mod tests {
         slot: usize,
         stopped: Arc<AtomicUsize>,
         fail_stop: bool,
+    }
+
+    #[derive(Debug)]
+    struct ModeOrderAdapter {
+        slot: usize,
+        log: Arc<Mutex<Vec<String>>>,
+        phase: u8,
+    }
+
+    #[derive(Debug)]
+    struct StartupAcpAdapter {
+        slot: usize,
+        events: std::collections::VecDeque<AgentEvent>,
+    }
+
+    impl StartupAcpAdapter {
+        fn new(slot: usize) -> Self {
+            Self {
+                slot,
+                events: [
+                    AgentEvent::ModesReplaced {
+                        slot,
+                        modes: vec![Mode {
+                            id: "full-access".into(),
+                            label: "Auto pilot".into(),
+                        }],
+                        current_mode: Some("full-access".into()),
+                    },
+                    AgentEvent::Ready {
+                        slot,
+                        capabilities: AgentCapabilities {
+                            supports_modes: true,
+                            ..AgentCapabilities::default()
+                        },
+                    },
+                ]
+                .into(),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl AgentAdapter for StartupAcpAdapter {
+        fn slot(&self) -> usize {
+            self.slot
+        }
+
+        fn protocol(&self) -> &'static str {
+            "acp"
+        }
+
+        fn capabilities(&self) -> AgentCapabilities {
+            AgentCapabilities {
+                supports_modes: true,
+                ..AgentCapabilities::default()
+            }
+        }
+
+        async fn start(&mut self) -> super::AdapterResult<()> {
+            Ok(())
+        }
+
+        async fn send_prompt(&mut self, _prompt: String) -> super::AdapterResult<()> {
+            Ok(())
+        }
+
+        async fn cancel(&mut self) -> super::AdapterResult<bool> {
+            Ok(true)
+        }
+
+        async fn answer_permission(
+            &mut self,
+            _request_id: String,
+            _answer: PermissionAnswer,
+        ) -> super::AdapterResult<()> {
+            Ok(())
+        }
+
+        async fn set_mode(&mut self, _mode: String) -> super::AdapterResult<()> {
+            Ok(())
+        }
+
+        async fn reload(&mut self) -> super::AdapterResult<()> {
+            self.events = Self::new(self.slot).events;
+            Ok(())
+        }
+
+        async fn stop(&mut self) -> super::AdapterResult<()> {
+            Ok(())
+        }
+
+        async fn next_event(&mut self) -> Option<super::AdapterResult<AgentEvent>> {
+            self.events.pop_front().map(Ok)
+        }
+    }
+
+    #[async_trait]
+    impl AgentAdapter for ModeOrderAdapter {
+        fn slot(&self) -> usize {
+            self.slot
+        }
+
+        fn capabilities(&self) -> AgentCapabilities {
+            AgentCapabilities {
+                supports_modes: true,
+                ..AgentCapabilities::default()
+            }
+        }
+
+        async fn start(&mut self) -> super::AdapterResult<()> {
+            self.log.lock().expect("log").push("start".into());
+            Ok(())
+        }
+
+        async fn send_prompt(&mut self, _prompt: String) -> super::AdapterResult<()> {
+            self.log.lock().expect("log").push("prompt".into());
+            Ok(())
+        }
+
+        async fn cancel(&mut self) -> super::AdapterResult<bool> {
+            Ok(true)
+        }
+
+        async fn answer_permission(
+            &mut self,
+            _request_id: String,
+            _answer: PermissionAnswer,
+        ) -> super::AdapterResult<()> {
+            Ok(())
+        }
+
+        async fn set_mode(&mut self, mode: String) -> super::AdapterResult<()> {
+            self.log.lock().expect("log").push(format!("mode:{mode}"));
+            Ok(())
+        }
+
+        async fn reload(&mut self) -> super::AdapterResult<()> {
+            self.log.lock().expect("log").push("reload".into());
+            self.phase = 0;
+            Ok(())
+        }
+
+        async fn stop(&mut self) -> super::AdapterResult<()> {
+            Ok(())
+        }
+
+        async fn next_event(&mut self) -> Option<super::AdapterResult<AgentEvent>> {
+            match self.phase {
+                0 => {
+                    self.phase = 1;
+                    Some(Ok(AgentEvent::ModesReplaced {
+                        slot: self.slot,
+                        modes: vec![Mode {
+                            id: "yolo".into(),
+                            label: "YOLO".into(),
+                        }],
+                        current_mode: None,
+                    }))
+                }
+                1 => {
+                    self.phase = 2;
+                    Some(Ok(AgentEvent::TurnComplete { slot: self.slot }))
+                }
+                _ => std::future::pending().await,
+            }
+        }
     }
 
     #[async_trait]
@@ -3728,7 +4268,7 @@ mod tests {
             .expect("auto-pilot alias");
         assert!(matches!(
             adapter.next_event().await,
-            Some(Ok(AgentEvent::ModesReplaced { current_mode: Some(mode), .. })) if mode == "default"
+            Some(Ok(AgentEvent::ModesReplaced { current_mode: Some(mode), .. })) if mode == "agy:full-access"
         ));
     }
 
@@ -3823,6 +4363,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn empty_acp_mode_catalog_disables_mode_control() {
+        let script = r#"read _; echo '{"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{}}}'; read _; echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"session-1","modes":{"availableModes":[]}}}'"#;
+        let cwd = std::env::current_dir().expect("cwd");
+        let mut adapter = AcpAdapter::new(0, cwd, "sh", vec!["-c".into(), script.into()]);
+        adapter.start().await.expect("initialize");
+        assert!(!adapter.capabilities().supports_modes);
+        assert!(matches!(
+            adapter.next_event().await,
+            Some(Ok(AgentEvent::ModesReplaced { modes, .. })) if modes.is_empty()
+        ));
+        assert!(matches!(
+            adapter.next_event().await,
+            Some(Ok(AgentEvent::Ready { capabilities, .. })) if !capabilities.supports_modes
+        ));
+        adapter.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn acp_mode_change_is_acknowledged_without_provider_notification() {
+        let script = r#"read _; echo '{"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{}}}'; read _; echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"session-1","modes":{"currentModeId":"plan","availableModes":[{"id":"plan","name":"Plan"},{"id":"yolo","name":"YOLO"}]}}}'; read _; echo '{"jsonrpc":"2.0","id":3,"result":{}}'"#;
+        let cwd = std::env::current_dir().expect("cwd");
+        let mut adapter = AcpAdapter::new(0, cwd, "sh", vec!["-c".into(), script.into()]);
+        adapter.start().await.expect("initialize");
+        adapter
+            .set_mode(codeswarm_core::policy::DEFAULT_POLICY_ID.into())
+            .await
+            .expect("set mode");
+        assert!(matches!(
+            adapter.next_event().await,
+            Some(Ok(AgentEvent::ModesReplaced { .. }))
+        ));
+        assert!(matches!(
+            adapter.next_event().await,
+            Some(Ok(AgentEvent::Ready { .. }))
+        ));
+        assert!(matches!(
+            adapter.next_event().await,
+            Some(Ok(AgentEvent::ModeUpdated { current_mode, .. })) if current_mode == "yolo"
+        ));
+        adapter.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
     async fn acp_reload_preserves_a_loadable_session_id() {
         let cwd = std::env::current_dir().expect("cwd");
         let mut adapter = AcpAdapter::with_session_id(
@@ -3832,11 +4415,27 @@ mod tests {
             Vec::new(),
             "saved-session",
         );
+        adapter.capabilities.supports_session_load = true;
         // A failed replacement process still must not erase the session ID:
         // the coordinator can report the startup error and offer another
         // reload, preserving the only handle that can resume the conversation.
         assert!(adapter.reload().await.is_err());
         assert_eq!(adapter.session_id.as_deref(), Some("saved-session"));
+    }
+
+    #[tokio::test]
+    async fn acp_reload_starts_a_fresh_session_when_loading_is_not_supported() {
+        let cwd = std::env::current_dir().expect("cwd");
+        let mut adapter = AcpAdapter::with_session_id(
+            0,
+            cwd,
+            "__codeswarm_missing_nonloadable_acp__",
+            Vec::new(),
+            "stale-session",
+        );
+        adapter.capabilities.supports_session_load = false;
+        assert!(adapter.reload().await.is_err());
+        assert_eq!(adapter.session_id, None);
     }
 
     #[tokio::test]
@@ -4208,6 +4807,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn relay_applies_default_policy_before_the_first_prompt() {
+        let first_log = Arc::new(Mutex::new(Vec::new()));
+        let second_log = Arc::new(Mutex::new(Vec::new()));
+        let first = AdapterHost::new(
+            Box::new(ModeOrderAdapter {
+                slot: 0,
+                log: Arc::clone(&first_log),
+                phase: 0,
+            }),
+            None,
+        );
+        let second = AdapterHost::new(
+            Box::new(ModeOrderAdapter {
+                slot: 1,
+                log: Arc::clone(&second_log),
+                phase: 0,
+            }),
+            None,
+        );
+        let mut relay = RelayHost::new(vec![first, second], 4).expect("relay");
+        relay.start().await.expect("start and synchronize policy");
+        relay.run_turn("task", 0).await.expect("first turn");
+        {
+            let log = first_log.lock().expect("log");
+            assert_eq!(log.as_slice(), ["start", "mode:yolo", "prompt"]);
+        }
+        assert_eq!(
+            second_log.lock().expect("log").as_slice(),
+            ["start", "mode:yolo"]
+        );
+        let added_log = Arc::new(Mutex::new(Vec::new()));
+        relay
+            .add_agent(
+                AdapterHost::new(
+                    Box::new(ModeOrderAdapter {
+                        slot: 2,
+                        log: Arc::clone(&added_log),
+                        phase: 0,
+                    }),
+                    None,
+                ),
+                "Added",
+                "added.example",
+                "added-agent",
+            )
+            .await
+            .expect("add with synchronized policy");
+        assert_eq!(
+            added_log.lock().expect("log").as_slice(),
+            ["start", "mode:yolo"]
+        );
+        relay.drop_agent(2).await.expect("drop added agent");
+        added_log.lock().expect("log").clear();
+        relay
+            .reload(2)
+            .await
+            .expect("reload with synchronized policy");
+        assert_eq!(
+            added_log.lock().expect("log").as_slice(),
+            ["reload", "mode:yolo"]
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_roster_is_ready_before_any_prompt_is_sent() {
+        let hosts = (0..2)
+            .map(|slot| AdapterHost::new(Box::new(StartupAcpAdapter::new(slot)), None))
+            .collect::<Vec<_>>();
+        let startup_events = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&startup_events);
+        let mut relay = RelayHost::new(hosts, 4).expect("relay");
+        relay.set_event_sink(move |event| captured.lock().expect("events").push(event));
+
+        relay.start().await.expect("complete startup handshake");
+
+        assert!(relay.dispatches().is_empty());
+        let ready_slots = startup_events
+            .lock()
+            .expect("events")
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::Ready { slot, .. } => Some(*slot),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ready_slots, vec![0, 1]);
+    }
+
+    #[tokio::test]
     async fn relay_host_dispatches_turns_sequentially() {
         let capabilities = AgentCapabilities {
             supports_cancel: true,
@@ -4263,8 +4951,17 @@ mod tests {
             [0, 1]
         );
         assert!(relay.dispatches()[0].1.contains("You are Claude"));
-        assert!(relay.dispatches()[0].1.contains("Codex"));
-        assert!(relay.dispatches()[0].1.contains("active collaborators"));
+        assert!(
+            relay.dispatches()[0]
+                .1
+                .contains("CodeSwarm roster (ordered)")
+        );
+        assert!(
+            relay.dispatches()[0]
+                .1
+                .contains("1. Claude — you, session owner")
+        );
+        assert!(relay.dispatches()[0].1.contains("2. Codex"));
         assert!(relay.dispatches()[1].1.contains(STOP_TOKEN));
         assert!(relay.dispatches()[0].1.contains("Do not use"));
     }
@@ -4464,6 +5161,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn relay_permission_answer_is_consumed_before_the_turn_completes() {
+        let first = AdapterHost::new(
+            Box::new(PermissionBlockingAdapter { slot: 0, phase: 0 }),
+            None,
+        );
+        let second = AdapterHost::new(
+            Box::new(ScriptedAdapter::new(
+                1,
+                AgentCapabilities::default(),
+                [AgentEvent::TurnComplete { slot: 1 }],
+            )),
+            None,
+        );
+        let mut relay = super::RelayHost::new(vec![first, second], 4).expect("relay");
+        let (seen_sender, mut seen_receiver) = tokio::sync::mpsc::unbounded_channel();
+        relay.set_event_sink(move |event| {
+            if matches!(event, AgentEvent::Permission { .. }) {
+                let _ = seen_sender.send(());
+            }
+        });
+        relay.start().await.expect("start");
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let answer = async move {
+            seen_receiver.recv().await.expect("permission request");
+            sender
+                .send(super::RelayPermissionAnswer {
+                    slot: 0,
+                    request_id: "permission-1".into(),
+                    answer: PermissionAnswer::Selected {
+                        option_id: "allow".into(),
+                    },
+                })
+                .expect("queue permission answer");
+        };
+        tokio::time::timeout(std::time::Duration::from_millis(100), async {
+            let ((), result) = tokio::join!(
+                answer,
+                relay.run_turn_with_permissions("task", 0, &mut receiver)
+            );
+            result
+        })
+        .await
+        .expect("permission-gated turn should not deadlock")
+        .expect("turn completes");
+    }
+
+    #[tokio::test]
     async fn relay_cancellation_interrupts_a_waiting_adapter_turn() {
         let first = AdapterHost::new(
             Box::new(PendingAdapter {
@@ -4473,20 +5217,37 @@ mod tests {
             None,
         );
         let second = AdapterHost::new(
-            Box::new(PendingAdapter {
-                slot: 1,
-                hang_on_cancel: false,
-            }),
+            Box::new(ScriptedAdapter::new(
+                1,
+                AgentCapabilities::default(),
+                [AgentEvent::TurnComplete { slot: 1 }],
+            )),
             None,
         );
         let mut relay = super::RelayHost::new(vec![first, second], 4).expect("relay");
         relay.start().await.expect("start");
         let cancellation = relay.cancellation();
-        let turn = relay.run_turn("task", 0);
-        tokio::pin!(turn);
-        cancellation.request();
-        let error = turn.await.expect_err("cancellation should stop turn");
+        let error = {
+            let turn = relay.run_turn("task", 0);
+            tokio::pin!(turn);
+            cancellation.request();
+            turn.await.expect_err("cancellation should stop turn")
+        };
         assert!(error.to_string().contains("relay turn cancelled"));
+
+        assert!(relay.relay_mut().enqueue_human("replacement job", Some(1)));
+        relay
+            .run_turn("", 1)
+            .await
+            .expect("replacement job reaches the selected peer");
+        let replacement = &relay.dispatches().last().expect("replacement dispatch").1;
+        assert!(replacement.contains("replacement job"));
+        assert!(replacement.contains("User "));
+        assert!(replacement.contains(":\ntask"));
+        let owner_updates = relay.relay_mut().unseen_context(0);
+        assert!(owner_updates.contains("User "));
+        assert!(owner_updates.contains(":\ntask"));
+        assert!(owner_updates.contains(":\nreplacement job"));
     }
 
     #[tokio::test]
@@ -4579,6 +5340,11 @@ mod tests {
             None,
         );
         let mut relay = RelayHost::new(vec![first, second], 4).expect("relay");
+        relay.set_roster_identities(vec!["owner.example".into(), "peer.example".into()]);
+        relay.set_roster_launch_specs(vec![
+            ("custom".into(), "owner".into()),
+            ("custom".into(), "peer".into()),
+        ]);
         let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let captured = std::sync::Arc::clone(&events);
         relay.set_event_sink(move |event| captured.lock().expect("lock").push(event));
@@ -4594,6 +5360,8 @@ mod tests {
                     None,
                 ),
                 "Reviewer",
+                "reviewer.example",
+                "reviewer --acp",
             )
             .await
             .expect("append agent");
@@ -4601,6 +5369,27 @@ mod tests {
         assert_eq!(
             relay.relay().active_slots().collect::<Vec<_>>(),
             vec![0, 1, 2]
+        );
+        assert_eq!(
+            relay.session_metadata().get("roster"),
+            Some(&serde_json::json!([
+                "owner.example",
+                "peer.example",
+                "reviewer.example"
+            ]))
+        );
+        relay.drop_agent(1).await.expect("drop middle peer");
+        let metadata = relay.session_metadata();
+        assert_eq!(
+            metadata.get("roster"),
+            Some(&serde_json::json!(["owner.example", "reviewer.example"]))
+        );
+        assert_eq!(
+            metadata.get("roster_launch_specs"),
+            Some(&serde_json::json!([
+                {"protocol": "custom", "command": "owner"},
+                {"protocol": "custom", "command": "reviewer --acp"}
+            ]))
         );
         assert!(
             events
@@ -4818,6 +5607,7 @@ mod tests {
             None,
         );
         let mut relay = super::RelayHost::new(vec![first, second], 4).expect("relay");
+        relay.set_roster_names(vec!["Codex".into(), "Qwen".into()]);
         relay.start().await.expect("start");
         relay.run_turn("task", 0).await.expect("first turn");
         relay.run_turn("review this", 0).await.expect("review turn");
@@ -4825,14 +5615,32 @@ mod tests {
         assert_eq!(relay.dispatches().len(), 2);
         assert_eq!(relay.dispatches()[0].0, 0);
         assert!(relay.dispatches()[0].1.contains("task"));
-        assert!(relay.dispatches()[0].1.contains("You are Agent 1"));
-        assert!(relay.dispatches()[0].1.contains("Agent 2"));
+        assert!(relay.dispatches()[0].1.contains("You are Codex"));
+        assert!(relay.dispatches()[0].1.contains("2. Qwen"));
         assert_eq!(relay.dispatches()[1].0, 1);
         assert!(relay.dispatches()[1].1.contains("review this"));
+        let public = relay.dispatches()[1]
+            .1
+            .split_once("Public updates:\n")
+            .map(|(_, updates)| updates)
+            .expect("review receives public context");
+        let header = public
+            .lines()
+            .find(|line| line.starts_with("Codex "))
+            .expect("named previous agent");
+        let timestamp = header
+            .strip_prefix("Codex ")
+            .and_then(|value| value.strip_suffix(':'))
+            .expect("timestamped header");
+        assert_eq!(timestamp.len(), 5);
+        assert_eq!(timestamp.as_bytes()[2], b':');
         assert!(
-            relay.dispatches()[1]
-                .1
-                .contains("Agent 0:\nimplemented the fix")
+            timestamp
+                .bytes()
+                .enumerate()
+                .all(|(index, byte)| { index == 2 || byte.is_ascii_digit() })
         );
+        assert!(public.contains("implemented the fix"));
+        assert!(!public.contains("Agent 0"));
     }
 }

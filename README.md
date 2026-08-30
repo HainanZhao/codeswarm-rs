@@ -106,6 +106,7 @@ Inside the conversation prompt:
   it; the former owner remains in its stable slot and is tombstoned.
 - `/swap A B` reorders two active roster slots without restarting their
   adapters; queued work and response colors follow the agents.
+- `/to SLOT` selects any active roster slot for the next message.
 - `/clear` clears the local transcript; `/close` exits the session.
 
 The interface keeps streamed output coalesced and transcript rows cached, so a

@@ -5,8 +5,9 @@
 //! and draws that slice.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::PathBuf,
+    time::Instant,
 };
 
 use codeswarm_core::{AgentCommand, AgentEvent, TerminalEvent, ToolStatus, UsageUpdate};
@@ -17,7 +18,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph, Widget},
+    widgets::{Block, Borders, Clear, Padding, Paragraph, Widget},
 };
 pub use tui_textarea::{Input, Key};
 use tui_textarea::{TextArea, WrapMode};
@@ -30,9 +31,22 @@ pub use path_index::{
 };
 
 const MAX_QUEUED_PROMPTS: usize = 100;
-const TRANSCRIPT_BG: Color = Color::Rgb(12, 16, 23);
-const STATUS_BG: Color = Color::Rgb(22, 28, 38);
-const PANEL_BG: Color = Color::Rgb(18, 23, 32);
+// Theme-adaptive chrome: let the terminal own its canvas and text colors,
+// then use one restrained teal accent for focus and controls. This stays
+// legible on both light and dark terminal themes.
+const TRANSCRIPT_BG: Color = Color::Reset;
+const STATUS_BG: Color = Color::Reset;
+const PANEL_BG: Color = Color::Reset;
+const PRIMARY_TEXT: Color = Color::Reset;
+const THOUGHT_TEXT: Color = Color::Rgb(142, 142, 147);
+const ACCENT: Color = Color::Rgb(36, 184, 176);
+const SEPARATOR: Color = Color::Gray;
+
+fn selected_style() -> Style {
+    Style::default()
+        .fg(ACCENT)
+        .add_modifier(Modifier::REVERSED | Modifier::BOLD)
+}
 
 fn normalized_mode(value: &str) -> Option<(&'static str, &'static str)> {
     match value.to_ascii_lowercase().as_str() {
@@ -93,6 +107,8 @@ pub enum LocalCommand {
     DropSlot(usize),
     Promote(usize),
     Swap(usize, usize),
+    SelectAgent(usize),
+    SelectText,
     Diff,
 }
 
@@ -345,12 +361,16 @@ impl Default for PromptEditor {
         textarea.set_block(
             Block::default()
                 .title(" Prompt ")
-                .title_style(Style::default().fg(Color::Cyan).bold())
+                .title_style(Style::default().fg(ACCENT).bold())
                 .borders(Borders::TOP)
-                .border_style(Style::default().fg(Color::Rgb(55, 75, 95))),
+                .padding(Padding::left(1))
+                .border_style(Style::default().fg(SEPARATOR)),
         );
-        textarea.set_style(Style::default().fg(Color::White).bg(Color::Rgb(18, 23, 32)));
-        textarea.set_cursor_style(Style::default().fg(Color::Black).bg(Color::Cyan));
+        textarea.set_style(Style::default().fg(PRIMARY_TEXT).bg(PANEL_BG));
+        textarea.set_cursor_style(selected_style());
+        // tui-textarea underlines the cursor line by default. Explicitly
+        // remove that inherited text modifier while retaining the cursor.
+        textarea.set_cursor_line_style(Style::default().remove_modifier(Modifier::UNDERLINED));
         textarea.set_wrap_mode(WrapMode::Word);
         textarea.set_min_rows(1);
         textarea.set_max_rows(8);
@@ -743,6 +763,7 @@ struct ConfigSnapshot {
     collapse_details: bool,
     notification_policy: NotificationPolicy,
     mode: String,
+    mode_policy: Option<String>,
     collaboration: String,
     diff_split: bool,
     show_thoughts: bool,
@@ -764,6 +785,7 @@ pub struct App {
     pub active_agent: String,
     pub status: String,
     mode: String,
+    mode_policy: Option<String>,
     requested_mode: Option<String>,
     collaboration: String,
     pub permission: Option<PermissionPrompt>,
@@ -776,6 +798,7 @@ pub struct App {
     terminal_title_flash: usize,
     terminal_title_blink: bool,
     terminal_focused: bool,
+    mouse_selection_mode: bool,
     show_thoughts: bool,
     expand_tools: bool,
     density: Density,
@@ -791,12 +814,16 @@ pub struct App {
     config_agents: Vec<StoreAgent>,
     config_roster_dirty: bool,
     config_snapshot: Option<ConfigSnapshot>,
+    config_collaboration_pending: bool,
     prompt_editor: PromptEditor,
     agent_names: BTreeMap<usize, String>,
+    agent_identities: BTreeMap<usize, String>,
     agent_states: BTreeMap<usize, String>,
     agent_modes: BTreeMap<usize, (Vec<codeswarm_core::Mode>, Option<String>)>,
     agent_commands: BTreeMap<usize, Vec<AgentCommand>>,
     agent_usage: BTreeMap<usize, UsageUpdate>,
+    agent_turn_started: BTreeMap<usize, Instant>,
+    agent_tool_calls: BTreeMap<usize, BTreeSet<String>>,
     failed_agent: Option<usize>,
     queued_prompts: VecDeque<QueuedPrompt>,
     next_queue_id: u64,
@@ -818,6 +845,7 @@ pub struct App {
     base_prompt_completions: Vec<String>,
     workspace_root: PathBuf,
     selected_agent: Option<usize>,
+    next_agent: Option<usize>,
 }
 
 const CONFIG_SETTING_COUNT: usize = 13;
@@ -833,6 +861,7 @@ impl Default for App {
             active_agent: "Initializing".into(),
             status: "idle".into(),
             mode: "Auto pilot".into(),
+            mode_policy: Some("full-access".into()),
             requested_mode: None,
             collaboration: "Roster relay".into(),
             permission: None,
@@ -845,6 +874,7 @@ impl Default for App {
             terminal_title_flash: 0,
             terminal_title_blink: false,
             terminal_focused: true,
+            mouse_selection_mode: false,
             show_thoughts: false,
             expand_tools: false,
             density: Density::Comfortable,
@@ -860,12 +890,16 @@ impl Default for App {
             config_agents: Vec::new(),
             config_roster_dirty: false,
             config_snapshot: None,
+            config_collaboration_pending: false,
             prompt_editor: PromptEditor::default(),
             agent_names: BTreeMap::new(),
+            agent_identities: BTreeMap::new(),
             agent_states: BTreeMap::new(),
             agent_modes: BTreeMap::new(),
             agent_commands: BTreeMap::new(),
             agent_usage: BTreeMap::new(),
+            agent_turn_started: BTreeMap::new(),
+            agent_tool_calls: BTreeMap::new(),
             failed_agent: None,
             queued_prompts: VecDeque::new(),
             next_queue_id: 0,
@@ -881,6 +915,7 @@ impl Default for App {
             base_prompt_completions: Vec::new(),
             workspace_root: PathBuf::new(),
             selected_agent: None,
+            next_agent: None,
         }
     }
 }
@@ -916,11 +951,13 @@ impl App {
                     "chat" | "discuss" | "discussion"
                 ) {
                     self.mode = "Chat".into();
+                    self.mode_policy = None;
                     self.requested_mode = None;
                     self.status = "mode set to Chat".into();
                     LocalCommand::Mode
                 } else if let Some(mode) = normalized_mode(&argument) {
                     self.mode = mode.1.into();
+                    self.mode_policy = Some(mode.0.into());
                     self.requested_mode = Some(mode.0.into());
                     self.status = format!("mode set to {}", self.mode);
                     LocalCommand::Mode
@@ -986,6 +1023,14 @@ impl App {
                     }
                 }
             }
+            "/to" => match argument.parse::<usize>() {
+                Ok(slot) => LocalCommand::SelectAgent(slot),
+                Err(_) => {
+                    self.status = "usage: /to SLOT".into();
+                    LocalCommand::Handled
+                }
+            },
+            "/select" => LocalCommand::SelectText,
             "/diff" => {
                 match argument.to_ascii_lowercase().as_str() {
                     "split" => self.diff_split = true,
@@ -1003,8 +1048,12 @@ impl App {
                 LocalCommand::Diff
             }
             "/help" => {
-                self.keyboard_help = true;
-                self.status = "keyboard help shown".into();
+                self.keyboard_help = !self.keyboard_help;
+                self.status = if self.keyboard_help {
+                    "keyboard help shown".into()
+                } else {
+                    "keyboard help hidden".into()
+                };
                 LocalCommand::Handled
             }
             "/clear" => {
@@ -1059,6 +1108,7 @@ impl App {
                 collapse_details: self.collapse_details,
                 notification_policy: self.notification_policy,
                 mode: self.mode.clone(),
+                mode_policy: self.mode_policy.clone(),
                 collaboration: self.collaboration.clone(),
                 diff_split: self.diff_split,
                 show_thoughts: self.show_thoughts,
@@ -1093,10 +1143,8 @@ impl App {
         self.config_roster_dirty
     }
 
-    pub fn config_collaboration_changed(&self) -> bool {
-        self.config_snapshot
-            .as_ref()
-            .is_some_and(|snapshot| self.collaboration != snapshot.collaboration)
+    pub fn take_config_collaboration_changed(&mut self) -> bool {
+        std::mem::take(&mut self.config_collaboration_pending)
     }
 
     pub fn mark_config_roster_saved(&mut self) {
@@ -1253,6 +1301,7 @@ impl App {
 
     pub fn handle_config_key(&mut self, key: ConfigKey) -> ConfigAction {
         if !self.config_visible {
+            self.config_collaboration_pending = false;
             return ConfigAction::Ignored;
         }
         match key {
@@ -1263,6 +1312,7 @@ impl App {
                     self.collapse_details = snapshot.collapse_details;
                     self.notification_policy = snapshot.notification_policy;
                     self.mode = snapshot.mode;
+                    self.mode_policy = snapshot.mode_policy;
                     self.collaboration = snapshot.collaboration;
                     self.diff_split = snapshot.diff_split;
                     self.show_thoughts = snapshot.show_thoughts;
@@ -1276,11 +1326,16 @@ impl App {
                     self.config_roster_dirty = false;
                 }
                 self.requested_mode = None;
+                self.config_collaboration_pending = false;
                 self.status = "changes discarded".into();
                 ConfigAction::Cancel
             }
             ConfigKey::Save => {
                 self.config_visible = false;
+                self.config_collaboration_pending = self
+                    .config_snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| self.collaboration != snapshot.collaboration);
                 self.config_snapshot = None;
                 self.status = "configuration saved".into();
                 ConfigAction::Save
@@ -1340,18 +1395,23 @@ impl App {
                                 .map_or(0, |index| (index + 1) % options.len());
                             let next = &options[index];
                             self.mode = next.label.clone();
+                            self.mode_policy = Some(next.id.clone());
                             self.requested_mode = Some(next.id.clone());
                         } else if self.mode == "Auto pilot" {
                             self.mode = "Chat".into();
+                            self.mode_policy = None;
                             self.requested_mode = None;
                         } else if self.mode == "Chat" {
                             self.mode = "Plan".into();
+                            self.mode_policy = Some("plan".into());
                             self.requested_mode = Some("plan".into());
                         } else if self.mode == "Plan" {
                             self.mode = "Accept Edits".into();
+                            self.mode_policy = Some("accept-edits".into());
                             self.requested_mode = Some("accept-edits".into());
                         } else {
                             self.mode = "Auto pilot".into();
+                            self.mode_policy = Some("full-access".into());
                             self.requested_mode = Some("full-access".into());
                         }
                     }
@@ -1516,6 +1576,10 @@ impl App {
         self.terminal_focused
     }
 
+    pub fn set_mouse_selection_mode(&mut self, enabled: bool) {
+        self.mouse_selection_mode = enabled;
+    }
+
     pub fn thoughts_enabled(&self) -> bool {
         self.show_thoughts
     }
@@ -1574,6 +1638,22 @@ impl App {
         &self.mode
     }
 
+    pub fn mode_policy(&self) -> Option<&str> {
+        self.mode_policy.as_deref()
+    }
+
+    pub fn current_mode_policy(&self) -> Option<String> {
+        let active = self.active_roster_slots();
+        let states = active
+            .iter()
+            .filter_map(|slot| self.agent_modes.get(slot).cloned())
+            .collect::<Vec<_>>();
+        if states.is_empty() {
+            return None;
+        }
+        codeswarm_core::policy::shared_current_mode(&states).map(|mode| mode.id)
+    }
+
     pub fn take_requested_mode(&mut self) -> Option<String> {
         self.requested_mode.take()
     }
@@ -1584,12 +1664,26 @@ impl App {
 
     pub fn set_mode(&mut self, mode: impl Into<String>) {
         self.mode = mode.into();
+        self.mode_policy = normalized_mode(&self.mode).map(|mode| mode.0.to_owned());
     }
 
     pub fn mode_options(&self) -> Vec<codeswarm_core::Mode> {
+        if self.active_roster_slots().into_iter().any(|slot| {
+            self.agent_states
+                .get(&slot)
+                .is_none_or(|state| state == "starting")
+        }) {
+            return Vec::new();
+        }
         let sets = self
             .agent_modes
-            .values()
+            .iter()
+            .filter(|(slot, _)| {
+                self.agent_states
+                    .get(slot)
+                    .is_none_or(|state| state != "dropped" && state != "error")
+            })
+            .map(|(_, modes)| modes)
             .map(|(modes, _)| modes.clone())
             .collect::<Vec<_>>();
         codeswarm_core::policy::shared_modes(&sets)
@@ -1608,6 +1702,17 @@ impl App {
         self.agent_states
             .entry(slot)
             .or_insert_with(|| "starting".into());
+        if self.next_agent.is_none() {
+            self.next_agent = Some(slot);
+        }
+    }
+
+    pub fn set_agent_identity(&mut self, slot: usize, identity: impl Into<String>) {
+        self.agent_identities.insert(slot, identity.into());
+    }
+
+    pub fn agent_identity(&self, slot: usize) -> Option<&str> {
+        self.agent_identities.get(&slot).map(String::as_str)
     }
 
     /// Remove a roster entry that failed before its adapter became visible.
@@ -1615,10 +1720,16 @@ impl App {
     /// discard its optimistic label when that transaction rolls back.
     pub fn remove_agent(&mut self, slot: usize) -> bool {
         let removed = self.agent_names.remove(&slot).is_some();
+        self.agent_identities.remove(&slot);
         self.agent_states.remove(&slot);
         self.agent_modes.remove(&slot);
         self.agent_commands.remove(&slot);
         self.agent_usage.remove(&slot);
+        self.agent_turn_started.remove(&slot);
+        self.agent_tool_calls.remove(&slot);
+        if self.next_agent == Some(slot) {
+            self.next_agent = self.next_roster_slot_after(slot);
+        }
         self.refresh_prompt_completions();
         removed
     }
@@ -1644,6 +1755,11 @@ impl App {
         if let Some(owner_name) = owner_name {
             self.agent_names.insert(slot, owner_name);
         }
+        let promoted_identity = self.agent_identities.remove(&slot);
+        self.agent_identities.remove(&0);
+        if let Some(identity) = promoted_identity {
+            self.agent_identities.insert(0, identity);
+        }
 
         let promoted_state = self.agent_states.remove(&slot);
         self.agent_states.remove(&0);
@@ -1652,29 +1768,36 @@ impl App {
         }
         self.agent_states.insert(slot, "dropped".into());
 
-        if let Some(promoted_modes) = self.agent_modes.remove(&slot) {
-            let owner_modes = self.agent_modes.remove(&0);
+        let promoted_modes = self.agent_modes.remove(&slot);
+        self.agent_modes.remove(&0);
+        if let Some(promoted_modes) = promoted_modes {
             self.agent_modes.insert(0, promoted_modes);
-            if let Some(modes) = owner_modes {
-                self.agent_modes.insert(slot, modes);
-            }
         }
-        if let Some(promoted_commands) = self.agent_commands.remove(&slot) {
-            let owner_commands = self.agent_commands.remove(&0);
+        let promoted_commands = self.agent_commands.remove(&slot);
+        self.agent_commands.remove(&0);
+        if let Some(promoted_commands) = promoted_commands {
             self.agent_commands.insert(0, promoted_commands);
-            if let Some(commands) = owner_commands {
-                self.agent_commands.insert(slot, commands);
-            }
         }
-        if let Some(promoted_usage) = self.agent_usage.remove(&slot) {
-            let owner_usage = self.agent_usage.remove(&0);
+        let promoted_usage = self.agent_usage.remove(&slot);
+        self.agent_usage.remove(&0);
+        if let Some(promoted_usage) = promoted_usage {
             self.agent_usage.insert(0, promoted_usage);
-            if let Some(usage) = owner_usage {
-                self.agent_usage.insert(slot, usage);
-            }
+        }
+        let promoted_timer = self.agent_turn_started.remove(&slot);
+        self.agent_turn_started.remove(&0);
+        if let Some(promoted_timer) = promoted_timer {
+            self.agent_turn_started.insert(0, promoted_timer);
+        }
+        let promoted_tools = self.agent_tool_calls.remove(&slot);
+        self.agent_tool_calls.remove(&0);
+        if let Some(promoted_tools) = promoted_tools {
+            self.agent_tool_calls.insert(0, promoted_tools);
         }
         self.refresh_prompt_completions();
         self.active_agent = self.agent_name(0);
+        if self.next_agent == Some(0) || self.next_agent == Some(slot) {
+            self.next_agent = Some(0);
+        }
         true
     }
 
@@ -1699,9 +1822,25 @@ impl App {
             .filter(|slot| {
                 self.agent_states
                     .get(slot)
-                    .is_none_or(|state| state != "dropped")
+                    .is_none_or(|state| state != "dropped" && state != "error")
             })
             .collect()
+    }
+
+    fn next_roster_slot_after(&self, slot: usize) -> Option<usize> {
+        let active = self.active_roster_slots();
+        active
+            .iter()
+            .copied()
+            .find(|candidate| *candidate > slot)
+            .or_else(|| active.first().copied())
+    }
+
+    fn mark_agent_turn_started(&mut self, slot: usize) {
+        self.next_agent = Some(slot);
+        self.agent_turn_started
+            .entry(slot)
+            .or_insert_with(Instant::now);
     }
 
     pub fn record_human_message(&mut self, prompt: &str, direct: bool) {
@@ -1776,18 +1915,39 @@ impl App {
 
     pub fn failed_agent(&self) -> Option<usize> {
         self.failed_agent
+            .filter(|slot| {
+                self.agent_states
+                    .get(slot)
+                    .is_some_and(|state| state == "error")
+            })
+            .or_else(|| {
+                self.agent_states
+                    .iter()
+                    .find_map(|(slot, state)| (state == "error").then_some(*slot))
+            })
     }
 
     pub fn mark_agent_reloaded(&mut self, slot: usize) {
         self.failed_agent = None;
+        self.agent_turn_started.remove(&slot);
+        self.agent_tool_calls.remove(&slot);
         self.agent_states.insert(slot, "starting".into());
         self.status = "reloading agent".into();
     }
 
     pub fn mark_agent_dropped(&mut self, slot: usize) {
+        if self.failed_agent == Some(slot) {
+            self.failed_agent = None;
+        }
         self.agent_states.insert(slot, "dropped".into());
+        self.agent_modes.remove(&slot);
         self.agent_commands.remove(&slot);
         self.agent_usage.remove(&slot);
+        self.agent_turn_started.remove(&slot);
+        self.agent_tool_calls.remove(&slot);
+        if self.next_agent == Some(slot) {
+            self.next_agent = self.next_roster_slot_after(slot);
+        }
         self.refresh_prompt_completions();
         self.status = format!("agent {slot} dropped");
     }
@@ -1817,6 +1977,14 @@ impl App {
             self.agent_names.insert(first, second_name);
             self.agent_names.insert(second, first_name);
         }
+        let first_identity = self.agent_identities.remove(&first);
+        let second_identity = self.agent_identities.remove(&second);
+        if let Some(identity) = first_identity {
+            self.agent_identities.insert(second, identity);
+        }
+        if let Some(identity) = second_identity {
+            self.agent_identities.insert(first, identity);
+        }
         let first_state = self.agent_states.remove(&first);
         let second_state = self.agent_states.remove(&second);
         if let (Some(first_state), Some(second_state)) = (first_state, second_state) {
@@ -1825,27 +1993,56 @@ impl App {
         }
         let first_modes = self.agent_modes.remove(&first);
         let second_modes = self.agent_modes.remove(&second);
-        if let (Some(first_modes), Some(second_modes)) = (first_modes, second_modes) {
-            self.agent_modes.insert(first, second_modes);
+        if let Some(first_modes) = first_modes {
             self.agent_modes.insert(second, first_modes);
+        }
+        if let Some(second_modes) = second_modes {
+            self.agent_modes.insert(first, second_modes);
         }
         let first_commands = self.agent_commands.remove(&first);
         let second_commands = self.agent_commands.remove(&second);
-        if let (Some(first_commands), Some(second_commands)) = (first_commands, second_commands) {
-            self.agent_commands.insert(first, second_commands);
+        if let Some(first_commands) = first_commands {
             self.agent_commands.insert(second, first_commands);
+        }
+        if let Some(second_commands) = second_commands {
+            self.agent_commands.insert(first, second_commands);
         }
         let first_usage = self.agent_usage.remove(&first);
         let second_usage = self.agent_usage.remove(&second);
-        if let (Some(first_usage), Some(second_usage)) = (first_usage, second_usage) {
-            self.agent_usage.insert(first, second_usage);
+        if let Some(first_usage) = first_usage {
             self.agent_usage.insert(second, first_usage);
+        }
+        if let Some(second_usage) = second_usage {
+            self.agent_usage.insert(first, second_usage);
+        }
+        let first_timer = self.agent_turn_started.remove(&first);
+        let second_timer = self.agent_turn_started.remove(&second);
+        if let Some(first_timer) = first_timer {
+            self.agent_turn_started.insert(second, first_timer);
+        }
+        if let Some(second_timer) = second_timer {
+            self.agent_turn_started.insert(first, second_timer);
+        }
+        let first_tools = self.agent_tool_calls.remove(&first);
+        let second_tools = self.agent_tool_calls.remove(&second);
+        if let Some(first_tools) = first_tools {
+            self.agent_tool_calls.insert(second, first_tools);
+        }
+        if let Some(second_tools) = second_tools {
+            self.agent_tool_calls.insert(first, second_tools);
         }
         self.refresh_prompt_completions();
         if self.failed_agent == Some(first) {
             self.failed_agent = Some(second);
         } else if self.failed_agent == Some(second) {
             self.failed_agent = Some(first);
+        }
+        for cursor in [&mut self.selected_agent, &mut self.next_agent] {
+            if *cursor == Some(first) {
+                *cursor = Some(second);
+            } else if *cursor == Some(second) {
+                *cursor = Some(first);
+            }
         }
         self.active_agent = self.agent_name(first);
         true
@@ -1993,6 +2190,10 @@ impl App {
         self.selected_agent = slot;
     }
 
+    pub fn next_agent_slot(&self) -> Option<usize> {
+        self.selected_agent.or(self.next_agent)
+    }
+
     /// Resolve a footer click using the same compact geometry as the renderer.
     /// Agent markers and names are forgiving targets, matching the Python UI.
     pub fn footer_action(&self, column: u16, width: u16) -> FooterAction {
@@ -2003,14 +2204,7 @@ impl App {
         let relative = usize::from(column - 1);
         let right_start = metrics.left_width;
         if metrics.right_width > 0 && relative >= right_start {
-            let collaboration_end = right_start + metrics.collaboration_width;
-            if relative < collaboration_end {
-                return FooterAction::OpenCollaboration;
-            }
-            if relative > collaboration_end {
-                return FooterAction::OpenMode;
-            }
-            return FooterAction::Ignored;
+            return FooterAction::OpenMode;
         }
 
         if self.collaboration == "Pair review" {
@@ -2169,6 +2363,34 @@ impl App {
     /// block per active agent turn.
     pub fn apply_event(&mut self, event: &AgentEvent) {
         match event {
+            AgentEvent::RosterUpdated { update } => match update {
+                codeswarm_core::RosterUpdate::Added {
+                    slot,
+                    name,
+                    identity,
+                } => {
+                    self.set_agent_name(*slot, name.clone());
+                    self.set_agent_identity(*slot, identity.clone());
+                    self.status = format!("agent {slot} added");
+                }
+                codeswarm_core::RosterUpdate::Reloaded { slot } => {
+                    self.mark_agent_reloaded(*slot);
+                }
+                codeswarm_core::RosterUpdate::Dropped { slot } => {
+                    self.mark_agent_dropped(*slot);
+                }
+                codeswarm_core::RosterUpdate::Promoted { from } => {
+                    self.promote_agent(*from);
+                    self.status = "new owner is active".into();
+                }
+                codeswarm_core::RosterUpdate::Swapped { first, second } => {
+                    self.swap_agents(*first, *second);
+                    self.status = format!("agents {first} and {second} swapped");
+                }
+                codeswarm_core::RosterUpdate::Rejected { action, detail } => {
+                    self.status = format!("unable to {action}: {detail}");
+                }
+            },
             AgentEvent::Ready { slot, .. } => {
                 self.active_agent = self.agent_name(*slot);
                 self.agent_states.insert(*slot, "ready".into());
@@ -2184,12 +2406,6 @@ impl App {
             } => {
                 self.agent_modes
                     .insert(*slot, (modes.clone(), current_mode.clone()));
-                if *slot == 0
-                    && let Some(current) = current_mode
-                    && let Some(mode) = modes.iter().find(|mode| mode.id == *current)
-                {
-                    self.mode = mode.label.clone();
-                }
             }
             AgentEvent::ModeUpdated { slot, current_mode } => {
                 let modes = self
@@ -2199,15 +2415,9 @@ impl App {
                     .unwrap_or_default();
                 self.agent_modes
                     .insert(*slot, (modes.clone(), Some(current_mode.clone())));
-                if *slot == 0 {
-                    self.mode = modes
-                        .iter()
-                        .find(|mode| mode.id == *current_mode)
-                        .map(|mode| mode.label.clone())
-                        .unwrap_or_else(|| current_mode.clone());
-                }
             }
             AgentEvent::UserText { slot, text } => {
+                self.mark_agent_turn_started(*slot);
                 let key = (*slot, codeswarm_transcript::BlockKind::Human);
                 let block = self.streaming_blocks.get(&key).copied().unwrap_or_else(|| {
                     let id = self.transcript.append(
@@ -2230,11 +2440,12 @@ impl App {
                 self.agent_usage.insert(*slot, usage.clone());
             }
             AgentEvent::Text { slot, text } => {
+                self.mark_agent_turn_started(*slot);
                 let key = (*slot, codeswarm_transcript::BlockKind::Agent);
                 let block = self.streaming_blocks.get(&key).copied().unwrap_or_else(|| {
                     let id = self.transcript.append(
                         codeswarm_transcript::BlockKind::Agent,
-                        format!("{}: ", self.agent_name(*slot)),
+                        agent_message_prefix(&self.agent_name(*slot)),
                         false,
                     );
                     self.streaming_blocks.insert(key, id);
@@ -2246,11 +2457,12 @@ impl App {
                 self.status = "streaming".into();
             }
             AgentEvent::Thought { slot, text } => {
+                self.mark_agent_turn_started(*slot);
                 let key = (*slot, codeswarm_transcript::BlockKind::Thought);
                 let id = self.streaming_blocks.get(&key).copied().unwrap_or_else(|| {
                     let id = self.transcript.append(
                         codeswarm_transcript::BlockKind::Thought,
-                        format!("{}: ", self.agent_name(*slot)),
+                        agent_message_prefix(&self.agent_name(*slot)),
                         !self.show_thoughts,
                     );
                     self.streaming_blocks.insert(key, id);
@@ -2263,6 +2475,30 @@ impl App {
                 self.focused_detail = Some(id);
             }
             AgentEvent::Tool { slot, update } => {
+                self.mark_agent_turn_started(*slot);
+                if update
+                    .title
+                    .trim_start()
+                    .to_ascii_lowercase()
+                    .starts_with("wait")
+                {
+                    self.active_agent = self.agent_name(*slot);
+                    self.agent_states.insert(*slot, "working".into());
+                    self.status = "waiting".into();
+                    return;
+                }
+                let generic_lifecycle = update.title.trim().eq_ignore_ascii_case("tool call")
+                    && update
+                        .detail
+                        .as_deref()
+                        .is_none_or(|detail| detail.trim().is_empty());
+                if generic_lifecycle {
+                    return;
+                }
+                self.agent_tool_calls
+                    .entry(*slot)
+                    .or_default()
+                    .insert(update.id.clone());
                 let state = match update.status {
                     ToolStatus::Pending => "pending",
                     ToolStatus::Running => "running",
@@ -2286,14 +2522,18 @@ impl App {
                         )
                     },
                 );
-                let collapsed = match self.tool_expand_policy {
-                    ToolExpandPolicy::Always => false,
-                    ToolExpandPolicy::Never => true,
-                    // The legacy "fail" default expands failures when the
-                    // global detail setting is collapsed, while respecting a
-                    // user's explicit request to show all details.
-                    ToolExpandPolicy::Fail => {
-                        self.collapse_details && update.status != ToolStatus::Failed
+                let collapsed = if kind == codeswarm_transcript::BlockKind::Tool {
+                    // Normal tool calls always enter the transcript as a
+                    // one-line status. Ctrl+O is the only path that opens the
+                    // retained output; failures must not expand themselves.
+                    true
+                } else {
+                    match self.tool_expand_policy {
+                        ToolExpandPolicy::Always => false,
+                        ToolExpandPolicy::Never => true,
+                        ToolExpandPolicy::Fail => {
+                            self.collapse_details && update.status != ToolStatus::Failed
+                        }
                     }
                 };
                 let key = (*slot, update.id.clone());
@@ -2310,9 +2550,12 @@ impl App {
                     self.tool_blocks.insert(key, id);
                     id
                 };
-                self.focused_detail = Some(id);
+                if kind == codeswarm_transcript::BlockKind::Diff {
+                    self.focused_detail = Some(id);
+                }
             }
             AgentEvent::Permission { slot, request } => {
+                self.mark_agent_turn_started(*slot);
                 self.active_agent = self.agent_name(*slot);
                 self.agent_states.insert(*slot, "working".into());
                 self.status = format!("permission: {}", request.title);
@@ -2325,6 +2568,7 @@ impl App {
                 ));
             }
             AgentEvent::Terminal { slot, event } => {
+                self.mark_agent_turn_started(*slot);
                 let text = match event {
                     TerminalEvent::Created { command, .. } => {
                         format!("{}: {command}", self.agent_name(*slot))
@@ -2339,16 +2583,13 @@ impl App {
                         format!("{}: terminal released", self.agent_name(*slot))
                     }
                 };
-                let expanded =
-                    matches!(event, TerminalEvent::Output { id, .. } if id == "local-shell");
-                self.focused_detail = Some(self.transcript.append(
-                    codeswarm_transcript::BlockKind::Tool,
-                    text,
-                    !expanded,
-                ));
+                self.transcript
+                    .append(codeswarm_transcript::BlockKind::Tool, text, true);
                 self.agent_states.insert(*slot, "working".into());
             }
             AgentEvent::TurnComplete { slot } => {
+                self.agent_turn_started.remove(slot);
+                self.agent_tool_calls.remove(slot);
                 self.streaming_blocks
                     .remove(&(*slot, codeswarm_transcript::BlockKind::Agent));
                 self.streaming_blocks
@@ -2366,12 +2607,15 @@ impl App {
                 }
                 self.status = "idle".into();
                 self.agent_states.insert(*slot, "ready".into());
+                self.next_agent = self.next_roster_slot_after(*slot);
             }
             AgentEvent::Failed {
                 slot,
                 started,
                 detail,
             } => {
+                self.agent_turn_started.remove(slot);
+                self.agent_tool_calls.remove(slot);
                 self.streaming_blocks
                     .remove(&(*slot, codeswarm_transcript::BlockKind::Agent));
                 self.streaming_blocks
@@ -2387,6 +2631,9 @@ impl App {
                 }
                 self.active_agent = self.agent_name(*slot);
                 self.agent_states.insert(*slot, "error".into());
+                if self.next_agent == Some(*slot) {
+                    self.next_agent = self.next_roster_slot_after(*slot);
+                }
                 self.failed_agent = Some(*slot);
                 self.status = if *started {
                     format!("crashed: {detail} · /reload or /drop")
@@ -2415,7 +2662,7 @@ impl App {
     }
 
     fn transcript_content_width(&self, outer_width: usize) -> usize {
-        outer_width.saturating_sub(2 + usize::from(self.show_scrollbar))
+        outer_width.saturating_sub(usize::from(self.show_scrollbar))
     }
 
     pub fn toggle_focused_detail(&mut self) -> Option<bool> {
@@ -2676,7 +2923,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     ])
     .split(area);
     let content_width = app.transcript_content_width(usize::from(rows[0].width));
-    let content_height = usize::from(rows[0].height.saturating_sub(1));
+    let content_height = usize::from(rows[0].height);
     if app.follow_tail {
         app.follow_tail(rows[0].width as usize, content_height);
     }
@@ -2718,22 +2965,29 @@ struct FooterMetrics {
     right_width: usize,
     agent_width: usize,
     path_width: usize,
-    status_width: usize,
-    collaboration_width: usize,
 }
 
 fn cell_width(value: &str) -> usize {
     Span::raw(value).width()
 }
 
-fn footer_control_labels(app: &App) -> (String, String) {
-    let collaboration = match app.collaboration.as_str() {
-        "Roster relay" => "Roster",
-        "Manual routing" => "Manual",
-        "Pair review" => "Pair",
-        value => value,
-    };
-    (format!(" {collaboration} "), format!(" {} ", app.mode))
+fn agent_message_prefix(name: &str) -> String {
+    let now = time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+    format!("{name}: [{:02}:{:02}] ", now.hour(), now.minute())
+}
+
+fn footer_mode_label(app: &App) -> String {
+    if app.mouse_selection_mode {
+        format!(" Select text · {} ", app.mode)
+    } else {
+        format!(" {} ", app.mode)
+    }
+}
+
+fn format_turn_elapsed(started: Instant) -> String {
+    let seconds = started.elapsed().as_secs();
+    let minutes = seconds / 60;
+    format!("{minutes}:{:02}", seconds % 60)
 }
 
 fn footer_metrics(app: &App, outer_width: u16) -> FooterMetrics {
@@ -2741,42 +2995,21 @@ fn footer_metrics(app: &App, outer_width: u16) -> FooterMetrics {
     if inner_width == 0 {
         return FooterMetrics::default();
     }
-    let (collaboration_label, mode_label) = footer_control_labels(app);
-    let collaboration_width = cell_width(&collaboration_label);
-    let right_width = if inner_width >= 64 {
-        collaboration_width
-            .saturating_add(cell_width(&mode_label))
-            .saturating_add(1)
-            .min(usize::from(inner_width))
-    } else if inner_width >= 24 {
-        collaboration_width.min(usize::from(inner_width))
-    } else {
-        0
-    };
+    let mode_label = footer_mode_label(app);
+    let right_width = cell_width(&mode_label).min(usize::from(inner_width) / 2);
     let left_width = usize::from(inner_width).saturating_sub(right_width);
     let agent_length = footer_agent_spans(app)
         .iter()
         .map(Span::width)
         .sum::<usize>();
-    let status = footer_status(app);
-    // Match the Python flex order: controls, roster, and status keep their
-    // intrinsic width; the working directory consumes only what remains.
-    // Under pressure the path disappears first, then status yields to the
-    // actionable roster.
-    let status_budget = left_width.saturating_add(1) / 2;
-    let status_width = cell_width(&status).min(status_budget);
-    let agent_width = agent_length.min(left_width.saturating_sub(status_width));
-    let path_width = left_width
-        .saturating_sub(agent_width)
-        .saturating_sub(status_width);
+    let agent_width = agent_length.min(left_width);
+    let path_width = left_width.saturating_sub(agent_width);
     FooterMetrics {
         inner_width,
         left_width,
         right_width,
         agent_width,
         path_width,
-        status_width,
-        collaboration_width: collaboration_width.min(right_width),
     }
 }
 
@@ -2803,6 +3036,33 @@ fn compact_cell_label(value: &str, width: usize) -> String {
     label
 }
 
+fn actionable_detail_preview(value: &str, width: usize) -> String {
+    const HINT: &str = " · Ctrl+O open";
+    let hint_width = cell_width(HINT);
+    let preview = compact_cell_label(value, width.saturating_sub(hint_width));
+    compact_cell_label(&format!("{preview}{HINT}"), width)
+}
+
+fn compact_workspace_path(path: &std::path::Path, width: usize) -> String {
+    if width == 0 || path.as_os_str().is_empty() {
+        return String::new();
+    }
+    let display = path.display().to_string();
+    if cell_width(&display) <= width {
+        return display;
+    }
+    let tail = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(display.as_str());
+    let shortened = format!("…/{tail}");
+    if cell_width(&shortened) <= width {
+        shortened
+    } else {
+        compact_cell_label(tail, width)
+    }
+}
+
 fn render_footer(buffer: &mut Buffer, area: Rect, app: &App) {
     if area.width == 0 || area.height == 0 {
         return;
@@ -2822,65 +3082,46 @@ fn render_footer(buffer: &mut Buffer, area: Rect, app: &App) {
     }
 
     let metrics = footer_metrics(app, area.width);
-    let (collaboration_label, mode_label) = footer_control_labels(app);
+    let mode_label = footer_mode_label(app);
     let agent_spans = footer_agent_spans(app);
-    let status = footer_status(app);
 
-    let mut x = inner.x;
     if metrics.agent_width > 0 {
         Paragraph::new(Line::from(agent_spans))
             .style(Style::default().bg(STATUS_BG))
-            .render(Rect::new(x, area.y, metrics.agent_width as u16, 1), buffer);
-        x = x.saturating_add(metrics.agent_width as u16);
+            .render(
+                Rect::new(inner.x, area.y, metrics.agent_width as u16, 1),
+                buffer,
+            );
     }
     if metrics.path_width > 0 {
         let path =
-            compact_workspace_path(&app.workspace_root, metrics.path_width.saturating_sub(2));
-        Paragraph::new(format!("  {path}"))
-            .style(Style::default().fg(Color::Gray).bg(TRANSCRIPT_BG))
-            .render(Rect::new(x, area.y, metrics.path_width as u16, 1), buffer);
-        x = x.saturating_add(metrics.path_width as u16);
-    }
-    if metrics.status_width > 0 {
-        Paragraph::new(compact_cell_label(&status, metrics.status_width))
-            .alignment(Alignment::Right)
-            .style(
-                Style::default()
-                    .fg(status_color(&app.status))
-                    .bg(TRANSCRIPT_BG),
-            )
-            .render(Rect::new(x, area.y, metrics.status_width as u16, 1), buffer);
+            compact_workspace_path(&app.workspace_root, metrics.path_width.saturating_sub(3));
+        if !path.is_empty() {
+            Paragraph::new(format!(" · {path}"))
+                .style(Style::default().fg(Color::Gray).bg(STATUS_BG))
+                .render(
+                    Rect::new(
+                        inner.x.saturating_add(metrics.agent_width as u16),
+                        area.y,
+                        metrics.path_width as u16,
+                        1,
+                    ),
+                    buffer,
+                );
+        }
     }
 
     if metrics.right_width == 0 {
         return;
     }
     let right_x = inner.right().saturating_sub(metrics.right_width as u16);
-    Paragraph::new(compact_cell_label(
-        &collaboration_label,
-        metrics.collaboration_width,
-    ))
-    .style(Style::default().fg(Color::White).bg(STATUS_BG).bold())
-    .render(
-        Rect::new(right_x, area.y, metrics.collaboration_width as u16, 1),
-        buffer,
-    );
-    let mode_width = metrics
-        .right_width
-        .saturating_sub(metrics.collaboration_width.saturating_add(1));
-    if mode_width > 0 {
-        Paragraph::new(compact_cell_label(&mode_label, mode_width))
-            .style(Style::default().fg(Color::Gray).bg(STATUS_BG))
-            .render(
-                Rect::new(
-                    right_x.saturating_add(metrics.collaboration_width as u16 + 1),
-                    area.y,
-                    mode_width as u16,
-                    1,
-                ),
-                buffer,
-            );
-    }
+    Paragraph::new(compact_cell_label(&mode_label, metrics.right_width))
+        .alignment(Alignment::Right)
+        .style(Style::default().fg(Color::Gray).bg(STATUS_BG))
+        .render(
+            Rect::new(right_x, area.y, metrics.right_width as u16, 1),
+            buffer,
+        );
 }
 
 fn footer_active_slots(app: &App) -> Vec<usize> {
@@ -2901,11 +3142,11 @@ fn footer_agent_label(app: &App, slot: usize, active_count: usize) -> String {
         .get(&slot)
         .map(String::as_str)
         .unwrap_or("starting");
-    let selected =
-        app.selected_agent == Some(slot) || (active_count == 1 && app.selected_agent.is_none());
+    let selected = app.next_agent_slot() == Some(slot)
+        || (active_count == 1 && app.next_agent_slot().is_none());
     let marker = match state {
         "working" => "●",
-        "starting" => "…",
+        "starting" => "◌",
         "error" => "!",
         _ if app.collaboration == "Manual routing" && selected => "⌖",
         _ => "○",
@@ -2915,7 +3156,19 @@ fn footer_agent_label(app: &App, slot: usize, active_count: usize) -> String {
     } else {
         ""
     };
-    format!("{arrow}{marker} {}", app.agent_name(slot))
+    let timer = app
+        .agent_turn_started
+        .get(&slot)
+        .map(|started| format!(" · {}", format_turn_elapsed(*started)))
+        .unwrap_or_default();
+    let tools = app
+        .agent_tool_calls
+        .get(&slot)
+        .map(BTreeSet::len)
+        .filter(|count| *count > 0)
+        .map(|count| format!(" · {count} {}", if count == 1 { "tool" } else { "tools" }))
+        .unwrap_or_default();
+    format!("{arrow}{marker} {}{timer}{tools}", app.agent_name(slot))
 }
 
 fn footer_agent_spans(app: &App) -> Vec<Span<'static>> {
@@ -2926,7 +3179,7 @@ fn footer_agent_spans(app: &App) -> Vec<Span<'static>> {
     let mut spans = vec![Span::raw(" ")];
     for (index, slot) in active.iter().enumerate() {
         if index > 0 {
-            spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled(" · ", Style::default().fg(SEPARATOR)));
         }
         let state = app
             .agent_states
@@ -2935,9 +3188,11 @@ fn footer_agent_spans(app: &App) -> Vec<Span<'static>> {
             .unwrap_or("starting");
         let working = state == "working";
         let name = app.agent_name(*slot);
-        let mut style = Style::default().fg(agent_color_for_slot(app, *slot, &name));
-        if working {
-            style = style.bold();
+        let mut style = Style::default()
+            .fg(agent_color_for_slot(app, *slot, &name))
+            .bold();
+        if !working {
+            style = style.add_modifier(Modifier::DIM);
         }
         spans.push(Span::styled(
             footer_agent_label(app, *slot, active.len()),
@@ -2946,48 +3201,6 @@ fn footer_agent_spans(app: &App) -> Vec<Span<'static>> {
     }
     spans.push(Span::raw(" "));
     spans
-}
-
-fn footer_status(app: &App) -> String {
-    let usage = app.active_agent_usage().map(|usage| {
-        let percent = usage
-            .used
-            .saturating_mul(100)
-            .checked_div(usage.size)
-            .unwrap_or(0);
-        format!("{:.1}K ({percent}%)", usage.used as f64 / 1000.0)
-    });
-    match (app.status.as_str(), usage) {
-        ("idle" | "ready" | "starting" | "streaming", Some(usage)) => usage,
-        ("idle" | "ready" | "starting", None) => String::new(),
-        (status, Some(usage)) => format!("{status} · {usage}"),
-        (status, None) => status.to_owned(),
-    }
-}
-
-fn compact_workspace_path(path: &std::path::Path, width: usize) -> String {
-    if width == 0 || path.as_os_str().is_empty() {
-        return String::new();
-    }
-    let mut display = path.display().to_string();
-    if let Some(home) = std::env::var_os("HOME") {
-        let home = std::path::Path::new(&home);
-        if let Ok(relative) = path.strip_prefix(home) {
-            display = if relative.as_os_str().is_empty() {
-                "~".into()
-            } else {
-                format!("~/{}", relative.display())
-            };
-        }
-    }
-    if cell_width(&display) <= width {
-        return display;
-    }
-    let tail = display
-        .rsplit_once('/')
-        .map(|(_, tail)| tail)
-        .unwrap_or(display.as_str());
-    compact_cell_label(&format!("…/{tail}"), width)
 }
 
 fn render_path_picker(buffer: &mut Buffer, area: Rect, app: &App) {
@@ -3009,12 +3222,9 @@ fn render_path_picker(buffer: &mut Buffer, area: Rect, app: &App) {
         let marker = if selected { "▶" } else { " " };
         let suffix = if candidate.directory { "/" } else { "" };
         let style = if selected {
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD)
+            selected_style()
         } else {
-            Style::default().fg(Color::LightCyan)
+            Style::default().fg(ACCENT)
         };
         let path = compact_label(
             &format!("{}{}", candidate.path, suffix),
@@ -3029,7 +3239,7 @@ fn render_path_picker(buffer: &mut Buffer, area: Rect, app: &App) {
         .block(
             Block::default()
                 .borders(Borders::TOP | Borders::BOTTOM)
-                .border_style(Style::default().fg(Color::Cyan)),
+                .border_style(Style::default().fg(SEPARATOR)),
         )
         .render(area, buffer);
 }
@@ -3040,12 +3250,9 @@ fn render_path_picker(buffer: &mut Buffer, area: Rect, app: &App) {
 /// without rescanning the workspace or allocating a second candidate.
 fn path_match_spans(path: &str, offsets: &[usize], selected: bool) -> Vec<Span<'static>> {
     let base = if selected {
-        Style::default()
-            .fg(Color::Black)
-            .bg(Color::Cyan)
-            .add_modifier(Modifier::BOLD)
+        selected_style()
     } else {
-        Style::default().fg(Color::LightCyan)
+        Style::default().fg(ACCENT)
     };
     let matched = if selected {
         base.add_modifier(Modifier::UNDERLINED)
@@ -3096,8 +3303,8 @@ fn render_compact(frame: &mut Frame, app: &mut App, area: Rect) {
     }
     if area.height > 2 {
         let transcript_area = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(2));
-        let width = transcript_area.width.saturating_sub(2) as usize;
-        let height = usize::from(transcript_area.height.saturating_sub(1));
+        let width = transcript_area.width as usize;
+        let height = usize::from(transcript_area.height);
         if app.follow_tail {
             app.follow_tail(transcript_area.width as usize, height);
         }
@@ -3115,13 +3322,28 @@ fn render_compact(frame: &mut Frame, app: &mut App, area: Rect) {
         let prompt_area = Rect::new(area.x, area.bottom().saturating_sub(2), area.width, 1);
         let prompt = compact_prompt(&app.prompt, area.width as usize);
         Paragraph::new(prompt)
-            .style(Style::default().fg(Color::White).bg(PANEL_BG))
+            .style(Style::default().fg(PRIMARY_TEXT).bg(PANEL_BG))
             .render(prompt_area, frame.buffer_mut());
         render_footer(
             frame.buffer_mut(),
             Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1),
             app,
         );
+
+        if app.keyboard_help_visible() {
+            let help_height = app.help_height().min(area.height.saturating_sub(2));
+            if help_height > 0 {
+                render_keyboard_help(
+                    frame.buffer_mut(),
+                    Rect::new(
+                        area.x,
+                        prompt_area.y.saturating_sub(help_height),
+                        area.width,
+                        help_height,
+                    ),
+                );
+            }
+        }
 
         // Keep the path picker usable in a narrow tmux/mobile pane too.  It
         // overlays the lower transcript rows, but never covers the prompt,
@@ -3154,7 +3376,7 @@ fn render_scrollbar(
     if area.width == 0 || viewport_height == 0 {
         return;
     }
-    let track_height = area.height.saturating_sub(2) as usize;
+    let track_height = area.height as usize;
     if track_height == 0 {
         return;
     }
@@ -3179,13 +3401,11 @@ fn render_scrollbar(
             "│"
         };
         let style = if symbol == "█" {
-            Style::default().fg(Color::DarkGray).bg(TRANSCRIPT_BG)
+            Style::default().fg(ACCENT).bg(TRANSCRIPT_BG)
         } else {
-            Style::default()
-                .fg(Color::Rgb(45, 55, 68))
-                .bg(TRANSCRIPT_BG)
+            Style::default().fg(SEPARATOR).bg(TRANSCRIPT_BG)
         };
-        buffer[(x, area.y.saturating_add(1 + offset as u16))]
+        buffer[(x, area.y.saturating_add(offset as u16))]
             .set_symbol(symbol)
             .set_style(style);
     }
@@ -3217,21 +3437,6 @@ fn compact_prompt(value: &str, width: usize) -> String {
     format!("> {prompt}")
 }
 
-fn status_color(status: &str) -> Color {
-    let status = status.to_ascii_lowercase();
-    if status.contains("error") || status.contains("failed") || status.contains("crashed") {
-        Color::Red
-    } else if status.contains("permission") || status.contains("cancell") {
-        Color::Yellow
-    } else if status.contains("stream") || status.contains("think") || status.contains("running") {
-        Color::Cyan
-    } else if status == "ready" || status == "idle" {
-        Color::Green
-    } else {
-        Color::Gray
-    }
-}
-
 fn render_queue(buffer: &mut Buffer, area: Rect, app: &App) {
     let visible = app.queued_prompts.len().min(6);
     let mut lines = Vec::with_capacity(visible.saturating_add(1));
@@ -3253,12 +3458,9 @@ fn render_queue(buffer: &mut Buffer, area: Rect, app: &App) {
             .map_or_else(|| "next".to_owned(), |slot| format!("agent {slot}"));
         let kind = if queued.direct { "direct" } else { "queued" };
         let style = if app.selected_queue == Some(index) {
-            Style::default()
-                .fg(Color::Yellow)
-                .bg(Color::Rgb(50, 42, 22))
-                .add_modifier(Modifier::BOLD)
+            selected_style()
         } else {
-            Style::default().fg(Color::White)
+            Style::default().fg(PRIMARY_TEXT)
         };
         lines.push(Line::from(vec![
             Span::styled(format!(" {marker} {kind} → {target}: "), style),
@@ -3270,21 +3472,19 @@ fn render_queue(buffer: &mut Buffer, area: Rect, app: &App) {
         .block(
             Block::default()
                 .borders(Borders::TOP | Borders::BOTTOM)
-                .border_style(Style::default().fg(Color::Rgb(65, 75, 90))),
+                .border_style(Style::default().fg(SEPARATOR)),
         )
         .render(area, buffer);
 }
 
 fn render_keyboard_help(buffer: &mut Buffer, area: Rect) {
     let lines = [
-        " keys: ↑/↓ scroll · End follow tail · Tab details · Ctrl+K cancel queue · ? hide help",
-        " commands: /help  /cancel  /clear  /config  /agents  /add  /export  /diff  /mode  /collab  /reload  /drop  /promote  /swap",
-        " /mode chat · /collab roster|manual|pair",
-        " /clear clears the local transcript · /close exits the session",
-        " Ctrl+Enter sends to the selected agent · Ctrl+C cancels active work",
-        " Tab completes a slash command · Shift+Enter inserts a newline",
-        "",
-        " Press F1 or ? to hide this help",
+        " Help · Esc / F1 / ? close · /help toggles",
+        " Scroll: wheel or PgUp/PgDn · Ctrl+↑/↓ fine · End follow tail",
+        " Input: Enter send · Shift+Enter newline · Tab complete",
+        " Turn: Ctrl+Enter direct · Ctrl+C cancel · Ctrl+K cancel queued",
+        " Agents: /agents /add /to SLOT /reload /drop /promote /swap",
+        " Session: /config /mode /collab /clear /export /diff /select /close",
     ];
     Paragraph::new(lines.into_iter().map(Line::raw).collect::<Vec<_>>())
         .style(Style::default().fg(Color::Gray).bg(PANEL_BG))
@@ -3371,11 +3571,13 @@ fn render_config(frame: &mut Frame, app: &App, area: Rect) {
     lines.push(Line::styled(
         "Configuration",
         Style::default()
-            .fg(Color::White)
+            .fg(PRIMARY_TEXT)
             .add_modifier(Modifier::BOLD),
     ));
     lines.push(Line::raw(""));
-    let row_capacity = usize::from(modal.height.saturating_sub(4)).max(1);
+    // The border consumes two rows; header and pinned action footer consume
+    // two rows each. Only the remainder belongs to the scrollable settings.
+    let row_capacity = usize::from(modal.height.saturating_sub(6)).max(1);
     let start = app
         .config_selected
         .saturating_sub(row_capacity.saturating_sub(1))
@@ -3391,12 +3593,9 @@ fn render_config(frame: &mut Frame, app: &App, area: Rect) {
             let marker = if selected { "▶" } else { " " };
             let checked = if agent.selected { "☑" } else { "☐" };
             let line_style = if selected {
-                Style::default()
-                    .fg(Color::White)
-                    .bg(Color::Rgb(38, 48, 65))
-                    .add_modifier(Modifier::BOLD)
+                selected_style()
             } else {
-                Style::default().fg(Color::White)
+                Style::default().fg(PRIMARY_TEXT)
             };
             let availability = if agent.available { "ready" } else { "missing" };
             let name = if compact {
@@ -3422,17 +3621,14 @@ fn render_config(frame: &mut Frame, app: &App, area: Rect) {
         let selected = index == app.config_selected;
         let marker = if selected { "▶" } else { " " };
         let value_style = if mutable {
-            Style::default().fg(if selected { Color::Green } else { Color::Cyan })
+            Style::default().fg(if selected { ACCENT } else { Color::Gray })
         } else {
             Style::default().fg(Color::Gray)
         };
         let line_style = if selected {
-            Style::default()
-                .fg(Color::White)
-                .bg(Color::Rgb(38, 48, 65))
-                .add_modifier(Modifier::BOLD)
+            selected_style()
         } else {
-            Style::default().fg(Color::White)
+            Style::default().fg(PRIMARY_TEXT)
         };
         let label = if compact {
             match label {
@@ -3463,12 +3659,13 @@ fn render_config(frame: &mut Frame, app: &App, area: Rect) {
         ]));
     }
     lines.push(Line::raw(""));
+    let actions = if compact {
+        " Ctrl+S Save · Esc Discard"
+    } else {
+        " Ctrl+S Save · Esc Discard · Enter Change · ↑/↓ Navigate · Alt+↑/↓ Reorder"
+    };
     lines.push(Line::styled(
-        format!(
-            " ↑/↓ select · Enter change · Alt+↑/↓ reorder · Ctrl+S save · Esc close  ({}/{})",
-            app.config_selected + 1,
-            total_rows
-        ),
+        format!("{actions}  ({}/{})", app.config_selected + 1, total_rows),
         Style::default().fg(Color::Gray),
     ));
     Paragraph::new(lines)
@@ -3476,9 +3673,9 @@ fn render_config(frame: &mut Frame, app: &App, area: Rect) {
         .block(
             Block::default()
                 .title(" CodeSwarm settings ")
-                .title_style(Style::default().fg(Color::Cyan).bold())
+                .title_style(Style::default().fg(ACCENT).bold())
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Cyan)),
+                .border_style(Style::default().fg(SEPARATOR)),
         )
         .render(modal, frame.buffer_mut());
 }
@@ -3505,7 +3702,7 @@ fn render_store(frame: &mut Frame, app: &App, area: Rect) {
                 "Choose your agents"
             },
             Style::default()
-                .fg(Color::White)
+                .fg(PRIMARY_TEXT)
                 .add_modifier(Modifier::BOLD),
         ),
         Line::styled(
@@ -3560,12 +3757,9 @@ fn render_store(frame: &mut Frame, app: &App, area: Rect) {
             "not found"
         };
         let style = if index == app.store_selected {
-            Style::default()
-                .fg(Color::White)
-                .bg(Color::Rgb(38, 48, 65))
-                .add_modifier(Modifier::BOLD)
+            selected_style()
         } else {
-            Style::default().fg(Color::White)
+            Style::default().fg(PRIMARY_TEXT)
         };
         if compact {
             lines.push(Line::from(vec![
@@ -3604,9 +3798,9 @@ fn render_store(frame: &mut Frame, app: &App, area: Rect) {
         .block(
             Block::default()
                 .title(" CodeSwarm agent store ")
-                .title_style(Style::default().fg(Color::Cyan).bold())
+                .title_style(Style::default().fg(ACCENT).bold())
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Cyan)),
+                .border_style(Style::default().fg(SEPARATOR)),
         )
         .render(modal, frame.buffer_mut());
 }
@@ -3637,9 +3831,9 @@ fn render_store_directory(frame: &mut Frame, app: &mut App, area: Rect) {
     .block(
         Block::default()
             .title(" Workspace directory ")
-            .title_style(Style::default().fg(Color::Cyan).bold())
+            .title_style(Style::default().fg(ACCENT).bold())
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Cyan)),
+            .border_style(Style::default().fg(SEPARATOR)),
     )
     .render(modal, frame.buffer_mut());
     app.prompt_editor.render(frame, inner);
@@ -3654,7 +3848,7 @@ fn render_permission(buffer: &mut Buffer, area: Rect, request: &PermissionPrompt
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(request.title.as_str(), Style::default().fg(Color::White)),
+        Span::styled(request.title.as_str(), Style::default().fg(PRIMARY_TEXT)),
     ]));
     for (index, option) in request.options.iter().enumerate() {
         let marker = if index == request.selected {
@@ -3663,12 +3857,9 @@ fn render_permission(buffer: &mut Buffer, area: Rect, request: &PermissionPrompt
             " "
         };
         let style = if index == request.selected {
-            Style::default()
-                .fg(Color::Yellow)
-                .bg(Color::Rgb(50, 42, 22))
-                .add_modifier(Modifier::BOLD)
+            selected_style()
         } else {
-            Style::default().fg(Color::White)
+            Style::default().fg(PRIMARY_TEXT)
         };
         lines.push(Line::from(vec![
             Span::styled(format!(" {marker} {}. ", index + 1), style),
@@ -3716,8 +3907,18 @@ fn render_transcript(
         Vec::new()
     } else {
         let mut in_code = false;
+        let focused_detail = app
+            .focused_detail
+            .filter(|id| app.transcript.is_collapsed(*id) == Some(true));
+        let row_width = usize::from(area.width).saturating_sub(usize::from(app.show_scrollbar));
         rows.into_iter()
-            .map(|row| {
+            .map(|mut row| {
+                if focused_detail == Some(row.block_id)
+                    && !(row.first_in_block && row.kind == codeswarm_transcript::BlockKind::Agent)
+                    && !row.text.is_empty()
+                {
+                    row.text = actionable_detail_preview(&row.text, row_width.saturating_sub(2));
+                }
                 if row.first_in_block {
                     in_code = false;
                 }
@@ -3733,20 +3934,37 @@ fn render_transcript(
                 } else {
                     "  "
                 };
-                if row.kind == codeswarm_transcript::BlockKind::Agent
-                    && row.first_in_block
+                if matches!(
+                    row.kind,
+                    codeswarm_transcript::BlockKind::Agent
+                        | codeswarm_transcript::BlockKind::Thought
+                ) && row.first_in_block
                     && let Some((speaker, body)) = row.text.split_once(": ")
                 {
                     let color = agent_color_for_name(app, speaker);
                     let mut spans = vec![
                         Span::styled(marker, Style::default().fg(color).bold()),
-                        Span::styled(format!("{speaker}:"), Style::default().fg(color).bold()),
+                        Span::styled(speaker.to_owned(), Style::default().fg(color).bold()),
                     ];
-                    spans.extend(markdown_spans(row.kind, &format!(" {body}"), &mut in_code));
+                    if let Some(end) = body.find(']').filter(|_| body.starts_with('[')) {
+                        spans.push(Span::styled(
+                            format!(" {}", &body[1..end]),
+                            Style::default().fg(THOUGHT_TEXT),
+                        ));
+                        let content = body[end + 1..].trim_start();
+                        if !content.is_empty() {
+                            spans.extend(markdown_spans(
+                                row.kind,
+                                &format!("  {content}"),
+                                &mut in_code,
+                            ));
+                        }
+                    } else {
+                        spans.extend(markdown_spans(row.kind, &format!(": {body}"), &mut in_code));
+                    }
                     return Line::from(spans);
                 }
-                let style = row_style(row.kind, &row.text);
-                let mut spans = vec![Span::styled(marker, style.add_modifier(Modifier::BOLD))];
+                let mut spans = vec![Span::styled(marker, marker_style(row.kind, &row.text))];
                 spans.extend(markdown_spans(row.kind, &row.text, &mut in_code));
                 Line::from(spans)
             })
@@ -3754,13 +3972,6 @@ fn render_transcript(
     };
     Paragraph::new(lines)
         .style(Style::default().bg(TRANSCRIPT_BG))
-        .block(
-            Block::default()
-                .title(" Conversation ")
-                .title_style(Style::default().fg(Color::Rgb(120, 145, 165)).bold())
-                .borders(Borders::LEFT | Borders::RIGHT)
-                .border_style(Style::default().fg(Color::Rgb(75, 95, 110))),
-        )
         .render(area, buffer);
 }
 
@@ -3810,15 +4021,11 @@ fn render_split_diff(buffer: &mut Buffer, area: Rect, rows: Vec<RenderRow>) {
         .render(columns[1], buffer);
 }
 
-const AGENT_COLORS: [Color; 8] = [
-    Color::LightBlue,
-    Color::LightGreen,
-    Color::LightYellow,
-    Color::LightMagenta,
-    Color::LightCyan,
-    Color::Magenta,
-    Color::LightRed,
-    Color::Blue,
+const AGENT_COLORS: [Color; 4] = [
+    Color::Rgb(175, 82, 222),
+    Color::Rgb(217, 119, 6),
+    Color::Rgb(214, 58, 104),
+    Color::Rgb(36, 138, 61),
 ];
 
 fn agent_slot_color(slot: usize) -> Color {
@@ -3826,20 +4033,10 @@ fn agent_slot_color(slot: usize) -> Color {
 }
 
 fn agent_header_color(name: &str) -> Color {
-    const COLORS: [Color; 8] = [
-        Color::LightBlue,
-        Color::LightGreen,
-        Color::LightYellow,
-        Color::LightMagenta,
-        Color::LightCyan,
-        Color::LightRed,
-        Color::Magenta,
-        Color::Blue,
-    ];
     let hash = name.bytes().fold(0usize, |hash, byte| {
         hash.wrapping_mul(31).wrapping_add(byte as usize)
     });
-    COLORS[hash % COLORS.len()]
+    AGENT_COLORS[hash % AGENT_COLORS.len()]
 }
 
 /// Resolve a transcript/footer identity to its roster slot whenever possible.
@@ -3863,14 +4060,22 @@ fn agent_color_for_slot(app: &App, slot: usize, name: &str) -> Color {
 
 fn block_style(kind: codeswarm_transcript::BlockKind) -> Style {
     match kind {
-        codeswarm_transcript::BlockKind::Human => Style::default()
-            .fg(Color::LightBlue)
-            .add_modifier(Modifier::BOLD),
-        codeswarm_transcript::BlockKind::Agent => Style::default().fg(Color::White),
-        codeswarm_transcript::BlockKind::Thought => Style::default().fg(Color::Gray).italic(),
-        codeswarm_transcript::BlockKind::Tool => Style::default().fg(Color::Yellow),
+        codeswarm_transcript::BlockKind::Human => {
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+        }
+        codeswarm_transcript::BlockKind::Agent => Style::default().fg(PRIMARY_TEXT),
+        codeswarm_transcript::BlockKind::Thought => Style::default().fg(THOUGHT_TEXT).italic(),
+        codeswarm_transcript::BlockKind::Tool => Style::default().fg(Color::Gray),
         codeswarm_transcript::BlockKind::Diff => Style::default().fg(Color::Magenta),
-        codeswarm_transcript::BlockKind::Notice => Style::default().fg(Color::Cyan),
+        codeswarm_transcript::BlockKind::Notice => Style::default().fg(THOUGHT_TEXT),
+    }
+}
+
+fn marker_style(kind: codeswarm_transcript::BlockKind, text: &str) -> Style {
+    match kind {
+        codeswarm_transcript::BlockKind::Tool => Style::default().fg(Color::Yellow).bold(),
+        codeswarm_transcript::BlockKind::Notice => Style::default().fg(ACCENT).bold(),
+        _ => row_style(kind, text).bold(),
     }
 }
 
@@ -4138,10 +4343,12 @@ mod tests {
     use tui_textarea::{Input, Key};
 
     use super::{
-        App, ConfigAction, ConfigKey, FooterAction, LocalCommand, PathPickerAction,
-        PermissionAction, PermissionKey, PromptAction, PromptEditor, StoreAction, StoreAgent,
-        StoreKey, agent_header_color, agent_slot_color, cell_width, compact_cell_label,
-        file_reference_spans, markdown_spans, markdown_style, render, row_style,
+        ACCENT, AGENT_COLORS, App, ConfigAction, ConfigKey, FooterAction, LocalCommand, PANEL_BG,
+        PRIMARY_TEXT, PathPickerAction, PermissionAction, PermissionKey, PromptAction,
+        PromptEditor, STATUS_BG, StoreAction, StoreAgent, StoreKey, THOUGHT_TEXT, TRANSCRIPT_BG,
+        agent_header_color, agent_slot_color, block_style, cell_width, compact_cell_label,
+        compact_workspace_path, file_reference_spans, footer_agent_label, format_turn_elapsed,
+        markdown_spans, markdown_style, marker_style, render, row_style, selected_style,
     };
 
     fn key(key: Key) -> Input {
@@ -4179,6 +4386,24 @@ mod tests {
         editor.handle_input(key(Key::Char('!')));
         assert_eq!(editor.text(), "héllo\n世!界");
         assert_eq!(editor.cursor(), (1, 2));
+    }
+
+    #[test]
+    fn chrome_uses_adaptive_surfaces_and_one_teal_accent() {
+        assert_eq!(TRANSCRIPT_BG, Color::Reset);
+        assert_eq!(STATUS_BG, Color::Reset);
+        assert_eq!(PANEL_BG, Color::Reset);
+        assert_eq!(PRIMARY_TEXT, Color::Reset);
+        assert_eq!(ACCENT, Color::Rgb(36, 184, 176));
+        assert_eq!(THOUGHT_TEXT, Color::Rgb(142, 142, 147));
+        assert_eq!(block_style(BlockKind::Human).fg, Some(ACCENT));
+        assert_eq!(block_style(BlockKind::Thought).fg, Some(THOUGHT_TEXT));
+        assert_eq!(block_style(BlockKind::Tool).fg, Some(Color::Gray));
+        assert_eq!(block_style(BlockKind::Notice).fg, Some(THOUGHT_TEXT));
+        assert_eq!(marker_style(BlockKind::Tool, "Run").fg, Some(Color::Yellow));
+        assert_eq!(marker_style(BlockKind::Notice, "Wait").fg, Some(ACCENT));
+        assert_eq!(selected_style().bg, None);
+        assert!(selected_style().add_modifier.contains(Modifier::REVERSED));
     }
 
     #[test]
@@ -4262,6 +4487,16 @@ mod tests {
         assert!(rendered.contains("Prompt"), "rendered={rendered:?}");
         assert!(rendered.contains("review"));
         assert!(rendered.contains("these changes"));
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(0, 1)].symbol(), " ");
+        assert_eq!(buffer[(1, 1)].symbol(), "r");
+        assert!(
+            editor
+                .textarea
+                .cursor_line_style()
+                .sub_modifier
+                .contains(Modifier::UNDERLINED)
+        );
     }
 
     #[test]
@@ -4435,7 +4670,25 @@ mod tests {
     }
 
     #[test]
-    fn local_shell_output_is_visible_in_the_transcript() {
+    fn conversation_does_not_add_vertical_side_borders() {
+        let backend = TestBackend::new(40, 8);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        let mut app = App::default();
+        app.set_scrollbar_visible(false);
+        app.transcript
+            .append(BlockKind::Agent, "Agent: response", false);
+        terminal
+            .draw(|frame| render(frame, &mut app))
+            .expect("draw conversation");
+        let buffer = terminal.backend().buffer();
+        for row in 0..buffer.area.height {
+            assert_ne!(buffer[(0, row)].symbol(), "│");
+            assert_ne!(buffer[(buffer.area.width - 1, row)].symbol(), "│");
+        }
+    }
+
+    #[test]
+    fn local_shell_output_is_hidden_but_retained_for_export() {
         let backend = TestBackend::new(80, 12);
         let mut terminal = Terminal::new(backend).expect("test terminal");
         let mut app = App::default();
@@ -4456,7 +4709,8 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
-        assert!(rendered.contains("shell-ok"), "rendered={rendered:?}");
+        assert!(!rendered.contains("shell-ok"), "rendered={rendered:?}");
+        assert!(app.export_markdown().contains("shell-ok"));
     }
 
     #[test]
@@ -4481,7 +4735,7 @@ mod tests {
         );
         assert_eq!(
             markdown_style(BlockKind::Agent, "normal text").fg,
-            Some(Color::White)
+            Some(Color::Reset)
         );
     }
 
@@ -4637,7 +4891,7 @@ mod tests {
     }
 
     #[test]
-    fn context_usage_uses_the_compact_python_footer_format() {
+    fn footer_omits_context_usage_on_mobile_friendly_layout() {
         let backend = TestBackend::new(100, 12);
         let mut terminal = Terminal::new(backend).expect("terminal");
         let mut app = App::default();
@@ -4660,7 +4914,7 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
-        assert!(rendered.contains("4.2K (3%)"), "rendered={rendered:?}");
+        assert!(!rendered.contains("4.2K (3%)"), "rendered={rendered:?}");
         assert!(!rendered.contains("128K"), "rendered={rendered:?}");
     }
 
@@ -4789,11 +5043,11 @@ mod tests {
                 .join(" "),
             false,
         );
-        app.transcript.append(BlockKind::Tool, "shell-ok", false);
+        app.transcript.append(BlockKind::Notice, "tail-ok", false);
         app.follow_tail(80, 8);
-        let tail = app.transcript.viewport(78, app.scroll_y, 8, 0);
+        let tail = app.transcript.viewport(79, app.scroll_y, 8, 0);
         assert!(
-            tail.iter().any(|row| row.text.contains("shell-ok")),
+            tail.iter().any(|row| row.text.contains("tail-ok")),
             "tail={tail:?}, scroll={}",
             app.scroll_y
         );
@@ -4807,14 +5061,91 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
-        assert!(rendered.contains("shell-ok"), "rendered={rendered:?}");
+        assert!(rendered.contains("tail-ok"), "rendered={rendered:?}");
     }
 
     #[test]
-    fn narrow_terminal_keeps_status_transcript_and_prompt_visible() {
+    fn ordinary_tools_render_no_conversation_lines() {
+        let backend = TestBackend::new(80, 8);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        let mut app = App::default();
+        app.transcript.append(BlockKind::Tool, "Read", true);
+        app.transcript.append(BlockKind::Tool, "Search", true);
+        app.transcript.append(BlockKind::Tool, "Run", true);
+
+        terminal
+            .draw(|frame| render(frame, &mut app))
+            .expect("draw");
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+
+        assert!(!rendered.contains("◆"), "rendered={rendered:?}");
+        assert!(!rendered.contains("Read"), "rendered={rendered:?}");
+        assert!(app.export_markdown().contains("## Tool\n\nRead"));
+    }
+
+    #[test]
+    fn only_the_actionable_detail_advertises_ctrl_o() {
+        let backend = TestBackend::new(100, 9);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        let mut app = App::default();
+        app.transcript
+            .append(BlockKind::Thought, "old thought detail", true);
+        let current = app
+            .transcript
+            .append(BlockKind::Thought, "current thought detail", true);
+        app.focused_detail = Some(current);
+
+        terminal
+            .draw(|frame| render(frame, &mut app))
+            .expect("draw collapsed details");
+        let rows = terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(100)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>();
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("old thought detail") && !row.contains("Ctrl+O"))
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("current thought detail") && row.contains("Ctrl+O open"))
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.contains("Ctrl+O open"))
+                .count(),
+            1
+        );
+
+        assert_eq!(app.toggle_focused_detail(), Some(false));
+        terminal
+            .draw(|frame| render(frame, &mut app))
+            .expect("draw opened detail");
+        let opened = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(!opened.contains("Ctrl+O open"));
+    }
+
+    #[test]
+    fn narrow_terminal_keeps_agents_mode_transcript_and_prompt_visible() {
         let backend = TestBackend::new(30, 6);
         let mut terminal = Terminal::new(backend).expect("test terminal");
         let mut app = App::default();
+        app.set_agent_name(0, "Agent");
         app.set_header("Very Long Agent Name", "streaming");
         app.prompt = "check status".into();
         app.transcript
@@ -4829,7 +5160,8 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
-        assert!(rendered.contains("streaming"));
+        assert!(rendered.contains("Agent"));
+        assert!(rendered.contains("Auto"));
         assert!(rendered.contains("response"));
         assert!(rendered.contains("> check status"));
     }
@@ -4859,9 +5191,10 @@ mod tests {
             .collect::<Vec<_>>();
         let footer = rows.last().expect("footer row");
         assert!(footer.contains("Claude"), "footer={footer:?}");
-        assert!(footer.contains("→ … Codex"), "footer={footer:?}");
+        assert!(footer.contains("→ ◌ Codex"), "footer={footer:?}");
+        assert!(!footer.contains("… Claude"), "footer={footer:?}");
         assert!(footer.contains("/work/codeswarm"), "footer={footer:?}");
-        assert!(footer.contains("Roster"), "footer={footer:?}");
+        assert!(!footer.contains("Roster"), "footer={footer:?}");
         assert!(footer.contains("Auto pilot"), "footer={footer:?}");
         assert!(
             rows[rows.len() - 2].contains("How can I help you today?"),
@@ -4877,7 +5210,7 @@ mod tests {
         app.set_selected_agent(Some(1));
 
         assert_eq!(app.footer_action(20, 120), FooterAction::SelectAgent(1));
-        assert_eq!(app.footer_action(98, 120), FooterAction::OpenCollaboration);
+        assert_eq!(app.footer_action(98, 120), FooterAction::Ignored);
         assert_eq!(app.footer_action(110, 120), FooterAction::OpenMode);
 
         app.set_collaboration("Pair review");
@@ -4885,9 +5218,107 @@ mod tests {
     }
 
     #[test]
+    fn footer_arrow_advances_and_persists_when_the_roster_is_idle() {
+        let mut app = App::default();
+        app.set_agent_name(0, "Claude");
+        app.set_agent_name(1, "Codex");
+        assert_eq!(app.next_agent_slot(), Some(0));
+        assert!(footer_agent_label(&app, 0, 2).contains("◌ Claude"));
+        app.apply_event(&codeswarm_core::AgentEvent::Ready {
+            slot: 0,
+            capabilities: codeswarm_core::AgentCapabilities::default(),
+        });
+        assert!(footer_agent_label(&app, 0, 2).contains("○ Claude"));
+        assert!(footer_agent_label(&app, 0, 2).starts_with("→ "));
+
+        app.apply_event(&codeswarm_core::AgentEvent::TurnComplete { slot: 0 });
+        assert_eq!(app.next_agent_slot(), Some(1));
+        assert!(footer_agent_label(&app, 1, 2).starts_with("→ "));
+
+        app.apply_event(&codeswarm_core::AgentEvent::TurnComplete { slot: 1 });
+        assert_eq!(app.next_agent_slot(), Some(0));
+        assert!(footer_agent_label(&app, 0, 2).starts_with("→ "));
+
+        app.set_selected_agent(Some(1));
+        assert!(footer_agent_label(&app, 1, 2).starts_with("→ "));
+        app.set_selected_agent(None);
+        assert!(footer_agent_label(&app, 0, 2).starts_with("→ "));
+    }
+
+    #[test]
+    fn footer_timer_covers_the_whole_turn_and_wait_stays_out_of_transcript() {
+        let mut app = App::default();
+        app.set_agent_name(0, "Codex");
+        app.set_agent_name(1, "Qwen");
+        app.apply_event(&codeswarm_core::AgentEvent::Thought {
+            slot: 0,
+            text: "checking".into(),
+        });
+        app.agent_turn_started.insert(
+            0,
+            std::time::Instant::now() - std::time::Duration::from_secs(65),
+        );
+        assert_eq!(format_turn_elapsed(app.agent_turn_started[&0]), "1:05");
+        assert!(footer_agent_label(&app, 0, 1).contains("Codex · 1:05"));
+        let blocks_before_wait = app.transcript.len();
+
+        for status in [
+            codeswarm_core::ToolStatus::Running,
+            codeswarm_core::ToolStatus::Completed,
+        ] {
+            app.apply_event(&codeswarm_core::AgentEvent::Tool {
+                slot: 0,
+                update: codeswarm_core::ToolUpdate {
+                    id: "wait".into(),
+                    title: "Wait".into(),
+                    status,
+                    detail: None,
+                },
+            });
+        }
+        assert_eq!(app.transcript.len(), blocks_before_wait);
+        assert!(footer_agent_label(&app, 0, 1).contains("· 1:05"));
+        assert!(!footer_agent_label(&app, 0, 1).contains("tool"));
+
+        app.apply_event(&codeswarm_core::AgentEvent::Tool {
+            slot: 0,
+            update: codeswarm_core::ToolUpdate {
+                id: "generic".into(),
+                title: "Tool call".into(),
+                status: codeswarm_core::ToolStatus::Completed,
+                detail: None,
+            },
+        });
+        assert_eq!(app.transcript.len(), blocks_before_wait);
+        assert!(!footer_agent_label(&app, 0, 1).contains("tool"));
+
+        for (id, title) in [("read", "Read files"), ("search", "Search code")] {
+            app.apply_event(&codeswarm_core::AgentEvent::Tool {
+                slot: 0,
+                update: codeswarm_core::ToolUpdate {
+                    id: id.into(),
+                    title: title.into(),
+                    status: codeswarm_core::ToolStatus::Completed,
+                    detail: Some("done".into()),
+                },
+            });
+        }
+        assert!(footer_agent_label(&app, 0, 1).contains("· 2 tools"));
+
+        app.apply_event(&codeswarm_core::AgentEvent::TurnComplete { slot: 0 });
+        assert!(!footer_agent_label(&app, 0, 1).contains("1:05"));
+        assert!(!footer_agent_label(&app, 0, 1).contains("tools"));
+        assert!(!app.agent_turn_started.contains_key(&0));
+    }
+
+    #[test]
     fn footer_geometry_uses_terminal_cell_width_for_unicode_names() {
         assert_eq!(cell_width("智能体"), 6);
         assert_eq!(compact_cell_label("智能体", 5), "智能…");
+        assert_eq!(
+            compact_workspace_path(std::path::Path::new("/very/long/work/codeswarm"), 11),
+            "…/codeswarm"
+        );
 
         let mut app = App::default();
         app.set_agent_name(0, "智能体");
@@ -4895,7 +5326,7 @@ mod tests {
     }
 
     #[test]
-    fn failure_status_is_visible_and_uses_error_color() {
+    fn failure_status_stays_out_of_the_compact_footer() {
         let backend = TestBackend::new(80, 24);
         let mut terminal = Terminal::new(backend).expect("test terminal");
         let mut app = App::default();
@@ -4908,12 +5339,9 @@ mod tests {
             .draw(|frame| render(frame, &mut app))
             .expect("draw error");
         let content = terminal.backend().buffer().content();
-        assert!(content.iter().any(|cell| cell.symbol() == "c"));
-        assert!(
-            content
-                .iter()
-                .any(|cell| cell.fg == ratatui::style::Color::Red)
-        );
+        let rendered = content.iter().map(|cell| cell.symbol()).collect::<String>();
+        assert!(!rendered.contains("connection lost"));
+        assert!(rendered.contains("Auto pilot"));
         assert!(app.status.contains("/reload"));
     }
 
@@ -4954,6 +5382,16 @@ mod tests {
     fn agent_headers_use_deterministic_distinct_identity_colors() {
         assert_eq!(agent_header_color("Claude"), agent_header_color("Claude"));
         assert_ne!(agent_header_color("a"), agent_header_color("b"));
+        assert_eq!(agent_slot_color(0), Color::Rgb(175, 82, 222));
+        assert_eq!(agent_slot_color(1), Color::Rgb(217, 119, 6));
+        assert_eq!(agent_slot_color(2), Color::Rgb(214, 58, 104));
+        assert_eq!(agent_slot_color(3), Color::Rgb(36, 138, 61));
+        assert!(AGENT_COLORS.iter().all(|color| {
+            !matches!(
+                color,
+                Color::Blue | Color::LightBlue | Color::Cyan | Color::LightCyan
+            ) && *color != ACCENT
+        }));
     }
 
     #[test]
@@ -5019,6 +5457,27 @@ mod tests {
         );
         assert_eq!(app.active_agent, "Codex");
         assert!(!app.promote_agent(1));
+    }
+
+    #[test]
+    fn roster_ui_changes_only_after_a_confirmed_backend_update() {
+        let mut app = App::default();
+        app.set_agent_name(0, "Owner");
+        app.set_agent_name(1, "Reviewer");
+        app.apply_event(&codeswarm_core::AgentEvent::RosterUpdated {
+            update: codeswarm_core::RosterUpdate::Rejected {
+                action: "promote agent 1".into(),
+                detail: "old owner refused to stop".into(),
+            },
+        });
+        assert_eq!(app.agent_name(0), "Owner");
+        assert_eq!(app.agent_name(1), "Reviewer");
+        app.apply_event(&codeswarm_core::AgentEvent::RosterUpdated {
+            update: codeswarm_core::RosterUpdate::Promoted { from: 1 },
+        });
+        assert_eq!(app.agent_name(0), "Reviewer");
+        assert_eq!(app.agent_name(1), "Owner");
+        assert_eq!(app.active_roster_slots(), vec![0]);
     }
 
     #[test]
@@ -5099,6 +5558,14 @@ mod tests {
         assert_eq!(
             app.handle_local_command("/swap 0 2"),
             Some(LocalCommand::Swap(0, 2))
+        );
+        assert_eq!(
+            app.handle_local_command("/to 12"),
+            Some(LocalCommand::SelectAgent(12))
+        );
+        assert_eq!(
+            app.handle_local_command("/select"),
+            Some(LocalCommand::SelectText)
         );
         assert_eq!(
             app.handle_local_command("/diff split"),
@@ -5404,7 +5871,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_expand_policy_matches_python_fail_always_never_choices() {
+    fn tool_expand_policy_never_makes_tool_activity_multiline() {
         let tool = |status| codeswarm_core::AgentEvent::Tool {
             slot: 0,
             update: codeswarm_core::ToolUpdate {
@@ -5415,24 +5882,22 @@ mod tests {
             },
         };
 
-        // The default `fail` policy keeps successful details collapsed but
-        // surfaces a failed tool for immediate diagnosis.
         let mut app = App::default();
         app.apply_event(&tool(codeswarm_core::ToolStatus::Completed));
-        assert_eq!(app.transcript.row_count(80), 1);
+        assert_eq!(app.transcript.row_count(80), 0);
         let mut failed = App::default();
         failed.apply_event(&tool(codeswarm_core::ToolStatus::Failed));
-        assert!(failed.transcript.row_count(80) > 1);
+        assert_eq!(failed.transcript.row_count(80), 0);
 
         let mut always = App::default();
         always.set_tool_expand_policy("always");
         always.apply_event(&tool(codeswarm_core::ToolStatus::Completed));
-        assert!(always.transcript.row_count(80) > 1);
+        assert_eq!(always.transcript.row_count(80), 0);
 
         let mut never = App::default();
         never.set_tool_expand_policy("never");
         never.apply_event(&tool(codeswarm_core::ToolStatus::Failed));
-        assert_eq!(never.transcript.row_count(80), 1);
+        assert_eq!(never.transcript.row_count(80), 0);
     }
 
     #[test]
@@ -5466,10 +5931,10 @@ mod tests {
             text: "fresh".into(),
         });
         assert_eq!(app.transcript.len(), 1);
-        assert_eq!(
-            app.transcript.viewport(80, 0, 10, 0)[0].text,
-            "Agent 0: fresh"
-        );
+        let rows = app.transcript.viewport(80, 0, 10, 0);
+        assert!(rows[0].text.starts_with("Agent 0: ["));
+        assert!(rows[0].text.ends_with(']'));
+        assert_eq!(rows[1].text, "fresh");
     }
 
     #[test]
@@ -5504,6 +5969,8 @@ mod tests {
         );
         assert!(rendered.contains("Roster"), "rendered={rendered:?}");
         assert!(rendered.contains("Codex"), "rendered={rendered:?}");
+        assert!(rendered.contains("Ctrl+S Save"), "rendered={rendered:?}");
+        assert!(rendered.contains("Esc Discard"), "rendered={rendered:?}");
         assert!(
             !rendered.contains("No messages yet"),
             "rendered={rendered:?}"
@@ -5533,6 +6000,34 @@ mod tests {
         assert!(rendered.contains("/collab"), "rendered={rendered:?}");
         assert!(rendered.contains("/mode"), "rendered={rendered:?}");
         assert!(rendered.contains("/clear"), "rendered={rendered:?}");
+        assert!(
+            rendered.contains("Esc / F1 / ? close"),
+            "rendered={rendered:?}"
+        );
+        assert_eq!(
+            app.handle_local_command("/help"),
+            Some(LocalCommand::Handled)
+        );
+        assert!(!app.keyboard_help_visible());
+
+        let backend = TestBackend::new(32, 12);
+        let mut mobile = Terminal::new(backend).expect("mobile terminal");
+        let mut mobile_app = App::default();
+        mobile_app.handle_local_command("/help");
+        mobile
+            .draw(|frame| render(frame, &mut mobile_app))
+            .expect("draw mobile help");
+        let mobile_help = mobile
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(
+            mobile_help.contains("Esc / F1 / ? close"),
+            "rendered={mobile_help:?}"
+        );
     }
 
     #[test]
@@ -5678,6 +6173,8 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect::<String>();
         assert!(config.contains("Follow"), "rendered={config:?}");
+        assert!(config.contains("Ctrl+S Save"), "rendered={config:?}");
+        assert!(config.contains("Esc Discard"), "rendered={config:?}");
         for _ in 0..12 {
             app.handle_config_key(ConfigKey::Down);
         }
@@ -5692,7 +6189,11 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect::<String>();
         assert!(
-            scrolled_config.contains("Sound"),
+            scrolled_config.contains("Roster"),
+            "rendered={scrolled_config:?}"
+        );
+        assert!(
+            scrolled_config.contains("Ctrl+S Save"),
             "rendered={scrolled_config:?}"
         );
         app.handle_config_key(ConfigKey::Cancel);
@@ -5754,7 +6255,7 @@ mod tests {
     }
 
     #[test]
-    fn streamed_chunks_extend_one_response_block() {
+    fn streamed_chunks_keep_one_slack_style_timestamp() {
         let mut app = App::default();
         app.apply_event(&codeswarm_core::AgentEvent::Text {
             slot: 0,
@@ -5765,16 +6266,110 @@ mod tests {
             text: "second".into(),
         });
         assert_eq!(app.transcript.len(), 1);
-        assert_eq!(
-            app.transcript.viewport(80, 0, 10, 0)[0].text,
-            "Agent 0: first second"
+        let rows = app.transcript.viewport(80, 0, 10, 0);
+        let timestamp = rows[0]
+            .text
+            .strip_prefix("Agent 0: [")
+            .and_then(|value| value.strip_suffix(']'))
+            .expect("agent message includes one timestamp");
+        assert_eq!(timestamp.len(), 5);
+        assert_eq!(timestamp.as_bytes()[2], b':');
+        assert!(
+            timestamp
+                .bytes()
+                .enumerate()
+                .all(|(index, byte)| index == 2 || byte.is_ascii_digit())
         );
+        assert_eq!(rows[1].text, "first second");
         app.apply_event(&codeswarm_core::AgentEvent::TurnComplete { slot: 0 });
         app.apply_event(&codeswarm_core::AgentEvent::Text {
             slot: 0,
             text: "next turn".into(),
         });
         assert_eq!(app.transcript.len(), 2);
+    }
+
+    #[test]
+    fn transcript_renders_chat_headers_instead_of_log_prefixes() {
+        let backend = TestBackend::new(80, 12);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        let mut app = App::default();
+        app.set_agent_name(0, "Codex");
+        app.set_scrollbar_visible(false);
+        app.transcript.append(BlockKind::Human, "You: hello", false);
+        app.transcript.append(
+            BlockKind::Thought,
+            "Codex: [12:05] checking relay state",
+            true,
+        );
+        app.transcript
+            .append(BlockKind::Tool, "Codex: Wait · completed", true);
+        app.transcript.append(
+            BlockKind::Agent,
+            "Codex: [12:06] Hello from the agent",
+            false,
+        );
+        app.transcript.append(
+            BlockKind::Agent,
+            "Qwen: [12:07] Reviewed and approved",
+            false,
+        );
+
+        terminal
+            .draw(|frame| render(frame, &mut app))
+            .expect("draw chat transcript");
+        let rows = terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(80)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>();
+        assert!(rows.iter().any(|row| row.contains("● Codex 12:05")));
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("  Thought · 3 words · checking relay state"))
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("  Hello from the agent"))
+        );
+        assert_eq!(
+            rows.iter().filter(|row| row.contains("Codex 12:")).count(),
+            1
+        );
+        assert!(rows.iter().all(|row| !row.contains("Wait · completed")));
+        let thought_row = rows
+            .iter()
+            .position(|row| row.contains("Thought · 3 words"))
+            .expect("thought row");
+        let answer_row = rows
+            .iter()
+            .position(|row| row.contains("Hello from the agent"))
+            .expect("answer row");
+        assert_eq!(answer_row, thought_row + 1);
+        assert!(rows.iter().all(|row| !row.contains("Codex:")));
+        assert!(rows.iter().all(|row| !row.contains("[12:")));
+        let human_row = rows
+            .iter()
+            .position(|row| row.contains("› You: hello"))
+            .expect("human row");
+        let header_row = rows
+            .iter()
+            .position(|row| row.contains("● Codex 12:05"))
+            .expect("agent header");
+        assert_eq!(header_row, human_row + 2);
+        assert!(rows[human_row + 1].trim().is_empty());
+        let qwen_header = rows
+            .iter()
+            .position(|row| row.contains("● Qwen 12:07"))
+            .expect("Qwen header");
+        assert_eq!(qwen_header, answer_row + 2);
+        assert!(rows[answer_row + 1].trim().is_empty());
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("  Reviewed and approved"))
+        );
     }
 
     #[test]
@@ -5790,6 +6385,28 @@ mod tests {
         });
         assert_eq!(app.transcript.len(), 1);
         assert_eq!(app.status, "thinking");
+        let thought = app.transcript.viewport(120, 0, 2, 0);
+        assert!(thought[0].text.starts_with("Agent 0: ["));
+        assert!(thought[0].text.ends_with(']'));
+        assert_eq!(thought[1].text, "Thought · 2 words · first second");
+
+        let backend = TestBackend::new(80, 8);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| render(frame, &mut app))
+            .expect("draw thought header");
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(rendered.contains("Agent 0"), "rendered={rendered:?}");
+        assert!(
+            rendered.contains("Thought · 2 words"),
+            "rendered={rendered:?}"
+        );
         app.apply_event(&codeswarm_core::AgentEvent::TurnComplete { slot: 0 });
         app.apply_event(&codeswarm_core::AgentEvent::Thought {
             slot: 0,
@@ -5799,7 +6416,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_details_are_lazy_until_explicitly_expanded() {
+    fn ordinary_tool_details_are_export_only() {
         let mut app = App::default();
         app.apply_event(&codeswarm_core::AgentEvent::Tool {
             slot: 0,
@@ -5807,12 +6424,12 @@ mod tests {
                 id: "tool-1".into(),
                 title: "Run tests".into(),
                 status: codeswarm_core::ToolStatus::Completed,
-                detail: Some("large output".into()),
+                detail: Some("large output\nsecond line".into()),
             },
         });
-        assert_eq!(app.transcript.row_count(80), 1);
-        assert_eq!(app.toggle_focused_detail(), Some(false));
-        assert!(app.transcript.row_count(80) >= 1);
+        assert_eq!(app.transcript.row_count(80), 0);
+        assert_eq!(app.toggle_focused_detail(), None);
+        assert!(app.export_markdown().contains("large output\nsecond line"));
     }
 
     #[test]
@@ -6018,7 +6635,7 @@ mod tests {
         );
         app.follow_tail(80, 10);
         let tail = app.scroll_y;
-        assert_eq!(tail, app.transcript.row_count(77).saturating_sub(10));
+        assert_eq!(tail, app.transcript.row_count(79).saturating_sub(10));
         assert!(app.follow_tail);
         app.scroll_by(-1, 80, 10);
         assert!(!app.follow_tail);
@@ -6033,13 +6650,77 @@ mod tests {
         app.follow_tail(80, 10);
         assert_eq!(
             app.scroll_y,
-            app.transcript.row_count(78).saturating_sub(10)
+            app.transcript.row_count(80).saturating_sub(10)
         );
         let base_height = app.content_height(24);
         app.queue_prompt("queued", Some(1), false);
         assert!(app.content_height(24) < base_height);
         app.toggle_keyboard_help();
         assert!(app.content_height(24) < base_height);
+    }
+
+    #[test]
+    fn scrolling_keeps_the_footer_on_the_last_physical_row() {
+        let backend = TestBackend::new(60, 10);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        let mut app = App::default();
+        app.set_agent_name(0, "Codex");
+        app.transcript.append(
+            BlockKind::Agent,
+            (0..400)
+                .map(|index| format!("word{index}"))
+                .collect::<Vec<_>>()
+                .join(" "),
+            false,
+        );
+
+        terminal
+            .draw(|frame| render(frame, &mut app))
+            .expect("draw tail");
+        let footer_before = terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(60)
+            .last()
+            .expect("footer")
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+
+        let content_height = app.content_height(10);
+        app.scroll_by(-3, 60, content_height);
+        terminal
+            .draw(|frame| render(frame, &mut app))
+            .expect("draw scrolled transcript");
+        let footer_after = terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(60)
+            .last()
+            .expect("footer")
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert_eq!(footer_before, footer_after);
+        assert!(footer_after.contains("Codex"));
+
+        app.set_mouse_selection_mode(true);
+        terminal
+            .draw(|frame| render(frame, &mut app))
+            .expect("draw selection window");
+        let selection_footer = terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(60)
+            .last()
+            .expect("footer")
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(selection_footer.contains("Select text"));
     }
 
     #[test]

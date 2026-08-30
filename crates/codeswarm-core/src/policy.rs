@@ -43,7 +43,7 @@ pub const POLICIES: &[ModePolicy] = &[
         id: "codeswarm:mode:manual",
         name: "Manual",
         description: "Ask before operations that require permission",
-        aliases: &["default", "manual", "ask"],
+        aliases: &["default", "manual", "ask", "agymanual"],
     },
     ModePolicy {
         id: "codeswarm:mode:accept-edits",
@@ -61,6 +61,7 @@ pub const POLICIES: &[ModePolicy] = &[
             "bypasspermissions",
             "skippermissions",
             "codeswarmstartupfullaccess",
+            "agyfullaccess",
         ],
     },
 ];
@@ -132,6 +133,28 @@ mod tests {
         ];
         let modes = shared_modes(&sets);
         assert!(modes.iter().any(|mode| mode.id == DEFAULT_POLICY_ID));
+    }
+
+    #[test]
+    fn maps_codex_full_access_catalog_to_auto_pilot() {
+        let modes = vec![
+            Mode {
+                id: "read-only".into(),
+                label: "Ask for approval".into(),
+            },
+            Mode {
+                id: "agent".into(),
+                label: "Approve for me".into(),
+            },
+            Mode {
+                id: "agent-full-access".into(),
+                label: "Full access".into(),
+            },
+        ];
+        assert_eq!(
+            super::resolve(DEFAULT_POLICY_ID, &modes).map(|mode| mode.id),
+            Some("agent-full-access".into())
+        );
     }
 
     #[test]

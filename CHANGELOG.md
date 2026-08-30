@@ -12,6 +12,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Bundled catalog entries for Qwen Code (`qwen --acp`) and OpenCode
   (`opencode acp`), both launched through the ACP mode built into each CLI.
 
+### Changed
+
+- Collapsed tool and thought details now show a one-line preview of their
+  first content line instead of a word count, and `Ctrl+O` expands or
+  collapses the latest detail. Consecutive collapsed tool calls share one
+  activity row and use only the `◆` marker instead of repeating the word
+  "Tool". The old hint advertised Enter, which is reserved for submitting
+  prompts.
+
+### Fixed
+
+- The prompt editor no longer underlines the cursor line.
+
 ## [0.6.43] - 2026-08-29
 
 ### Fixed

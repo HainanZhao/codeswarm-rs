@@ -126,6 +126,13 @@ impl Transcript {
         Some(next)
     }
 
+    pub fn is_collapsed(&self, id: u64) -> Option<bool> {
+        self.blocks
+            .iter()
+            .find(|block| block.id == id)
+            .map(|block| block.collapsed)
+    }
+
     /// Extend an in-progress block without changing its identity. Stream
     /// renderers use this to turn thousands of token chunks into one logical
     /// response rather than thousands of transcript objects.
@@ -204,10 +211,65 @@ impl Transcript {
 
         self.rows.clear();
         self.block_starts.clear();
+        let mut header_speaker: Option<String> = None;
         for block in &self.blocks {
+            if block.kind == BlockKind::Human {
+                header_speaker = None;
+            }
             self.block_starts.insert(block.id, self.rows.len());
-            let source = display_source(block);
-            for (line_index, line) in wrap(&source, width).into_iter().enumerate() {
+            let display = if block.collapsed {
+                std::borrow::Cow::Owned(collapsed_preview(block, width))
+            } else {
+                std::borrow::Cow::Borrowed(presentation_source(block))
+            };
+            if matches!(block.kind, BlockKind::Agent | BlockKind::Thought)
+                && let Some((speaker, timestamp, body)) = attributed_message(&display)
+            {
+                if header_speaker.as_deref() != Some(speaker) {
+                    if self.rows.last().is_some_and(|row| !row.text.is_empty()) {
+                        self.rows.push(RenderRow {
+                            block_id: block.id,
+                            kind: BlockKind::Agent,
+                            first_in_block: false,
+                            text: String::new(),
+                        });
+                    }
+                    self.rows.push(RenderRow {
+                        block_id: block.id,
+                        kind: BlockKind::Agent,
+                        first_in_block: true,
+                        text: truncate_chars(&format!("{speaker}: [{timestamp}]"), width),
+                    });
+                }
+                for line in wrap(body, width) {
+                    self.rows.push(RenderRow {
+                        block_id: block.id,
+                        kind: block.kind,
+                        first_in_block: false,
+                        text: line,
+                    });
+                }
+                header_speaker = Some(speaker.to_owned());
+                continue;
+            }
+            if matches!(block.kind, BlockKind::Agent | BlockKind::Thought) {
+                header_speaker = None;
+            }
+            // Tool and terminal lifecycle remains available to export, but
+            // the conversation represents it only through the footer count.
+            if block.kind == BlockKind::Tool {
+                continue;
+            }
+            if block.collapsed {
+                self.rows.push(RenderRow {
+                    block_id: block.id,
+                    kind: block.kind,
+                    first_in_block: true,
+                    text: collapsed_preview(block, width),
+                });
+                continue;
+            }
+            for (line_index, line) in wrap(&block.source, width).into_iter().enumerate() {
                 self.rows.push(RenderRow {
                     block_id: block.id,
                     kind: block.kind,
@@ -220,16 +282,99 @@ impl Transcript {
     }
 }
 
-fn display_source(block: &TranscriptBlock) -> String {
-    if !block.collapsed {
-        return block.source.clone();
+/// One-line stand-in for a collapsed block. Interaction hints are added by the
+/// TUI only to the single detail row that its Ctrl+O binding currently targets.
+fn collapsed_preview(block: &TranscriptBlock, width: usize) -> String {
+    if block.kind == BlockKind::Thought {
+        return collapsed_thought_preview(block, width);
     }
-    let words = block.source.split_whitespace().count();
-    format!(
-        "{} · {} words · press Enter to expand",
-        label(block.kind),
-        words
-    )
+    let preview = first_line_preview(block);
+    let prefix = match block.kind {
+        BlockKind::Tool => String::new(),
+        kind => format!("{} · ", label(kind)),
+    };
+    let budget = width.saturating_sub(prefix.chars().count());
+    let preview = truncate_chars(&preview, budget);
+    truncate_chars(&format!("{prefix}{preview}"), width)
+}
+
+fn attributed_message(source: &str) -> Option<(&str, &str, &str)> {
+    let (speaker, body) = source.split_once(": ")?;
+    let end = body.find(']').filter(|_| body.starts_with('['))?;
+    Some((speaker, &body[1..end], body[end + 1..].trim_start()))
+}
+
+fn collapsed_thought_preview(block: &TranscriptBlock, width: usize) -> String {
+    const ROLLING_WORDS: usize = 20;
+    let attribution = block.source.split_once(": ").and_then(|(speaker, body)| {
+        let end = body.find("] ").filter(|_| body.starts_with('['))?;
+        Some((speaker, &body[..=end], &body[end + 2..]))
+    });
+    let source = attribution.map_or(block.source.as_str(), |(_, _, content)| content);
+    let words = source.split_whitespace().collect::<Vec<_>>();
+    let unit = if words.len() == 1 { "word" } else { "words" };
+    let thought = format!("Thought · {} {unit}", words.len());
+    let prefix = attribution.map_or(thought.clone(), |(speaker, timestamp, _)| {
+        format!("{speaker}: {timestamp} {thought}")
+    });
+    if words.is_empty() || prefix.chars().count() >= width {
+        return truncate_chars(&prefix, width);
+    }
+
+    let start = words.len().saturating_sub(ROLLING_WORDS);
+    let mut rolling = words[start..].join(" ");
+    if start > 0 {
+        rolling.insert_str(0, "… ");
+    }
+    let separator = " · ";
+    let tail_budget = width.saturating_sub(prefix.chars().count() + separator.chars().count());
+    let rolling = truncate_start_chars(&rolling, tail_budget);
+    truncate_chars(&format!("{prefix}{separator}{rolling}"), width)
+}
+
+fn first_line_preview(block: &TranscriptBlock) -> String {
+    presentation_source(block)
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .unwrap_or_else(|| "(empty)".to_owned())
+}
+
+fn presentation_source(block: &TranscriptBlock) -> &str {
+    if matches!(block.kind, BlockKind::Tool | BlockKind::Diff) {
+        block
+            .source
+            .split_once(": ")
+            .map_or(block.source.as_str(), |(_, activity)| activity)
+    } else {
+        block.source.as_str()
+    }
+}
+
+/// Shorten `text` to at most `max` characters, replacing the dropped tail
+/// with an ellipsis when truncation occurs.
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn truncate_start_chars(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_owned();
+    }
+    if max == 0 {
+        return String::new();
+    }
+    let tail: String = text
+        .chars()
+        .skip(count.saturating_sub(max.saturating_sub(1)))
+        .collect();
+    format!("…{tail}")
 }
 
 fn label(kind: BlockKind) -> &'static str {
@@ -330,10 +475,168 @@ mod tests {
     #[test]
     fn collapsed_detail_does_not_materialize_source_rows() {
         let mut transcript = Transcript::default();
-        let id = transcript.append(BlockKind::Tool, fixtures::five_thousand_word_reply(), true);
+        let id = transcript.append(
+            BlockKind::Thought,
+            fixtures::five_thousand_word_reply(),
+            true,
+        );
         assert_eq!(transcript.row_count(80), 1);
         assert!(transcript.set_collapsed(id, false));
         assert!(transcript.row_count(80) > 100);
+    }
+
+    #[test]
+    fn collapsed_detail_shows_a_one_line_preview_without_ui_actions() {
+        let mut transcript = Transcript::default();
+        transcript.append(
+            BlockKind::Thought,
+            "cargo build --release\nwarning: unused variable `x`\nfinished",
+            true,
+        );
+        let rows = transcript.viewport(80, 0, 10, 0);
+        assert_eq!(rows.len(), 1);
+        assert!(
+            rows[0]
+                .text
+                .starts_with("Thought · 8 words · cargo build --release")
+        );
+        assert!(!rows[0].text.contains("Ctrl+O"));
+    }
+
+    #[test]
+    fn collapsed_preview_stays_on_one_row_at_any_width() {
+        let mut transcript = Transcript::default();
+        transcript.append(
+            BlockKind::Thought,
+            fixtures::five_thousand_word_reply(),
+            true,
+        );
+        for width in [20usize, 40, 80, 120] {
+            assert_eq!(transcript.row_count(width), 1);
+            let rows = transcript.viewport(width, 0, 10, 0);
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0].text.chars().count() <= width, "overflow at {width}");
+        }
+    }
+
+    #[test]
+    fn collapsed_preview_of_an_empty_block_is_labelled_empty() {
+        let mut transcript = Transcript::default();
+        transcript.append(BlockKind::Thought, "", true);
+        let rows = transcript.viewport(80, 0, 10, 0);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, "Thought · 0 words");
+        assert!(!rows[0].text.contains("Ctrl+O"));
+    }
+
+    #[test]
+    fn collapsed_thought_rolls_over_to_the_latest_twenty_words() {
+        let mut transcript = Transcript::default();
+        let source = (0..30)
+            .map(|index| format!("word{index}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        transcript.append(BlockKind::Thought, source, true);
+
+        let row = &transcript.viewport(240, 0, 1, 0)[0].text;
+        assert!(
+            row.starts_with("Thought · 30 words · … word10"),
+            "row={row:?}"
+        );
+        assert!(row.ends_with("word29"), "row={row:?}");
+        assert!(!row.contains("word9 "), "row={row:?}");
+    }
+
+    #[test]
+    fn collapsed_thought_keeps_agent_and_timestamp_attribution() {
+        let mut transcript = Transcript::default();
+        transcript.append(
+            BlockKind::Thought,
+            "Codex: [12:05] checking the relay state",
+            true,
+        );
+        let rows = transcript.viewport(120, 0, 2, 0);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].text, "Codex: [12:05]");
+        assert_eq!(rows[1].text, "Thought · 4 words · checking the relay state");
+    }
+
+    #[test]
+    fn wait_activity_is_hidden_but_exports_retain_it() {
+        let mut transcript = Transcript::default();
+        transcript.append(BlockKind::Tool, "Codex: Wait · completed", true);
+        assert_eq!(transcript.row_count(80), 0);
+        assert!(transcript.viewport(80, 0, 1, 0).is_empty());
+        assert!(transcript.markdown().contains("Codex: Wait · completed"));
+    }
+
+    #[test]
+    fn one_agent_turn_uses_one_header_across_thought_wait_and_answer() {
+        let mut transcript = Transcript::default();
+        transcript.append(BlockKind::Thought, "Codex: [12:05] checking state", true);
+        transcript.append(BlockKind::Tool, "Codex: Wait · completed", true);
+        transcript.append(BlockKind::Agent, "Codex: [12:06] final answer", false);
+
+        let rows = transcript.viewport(120, 0, 10, 0);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].text, "Codex: [12:05]");
+        assert_eq!(rows[1].text, "Thought · 2 words · checking state");
+        assert_eq!(rows[2].text, "final answer");
+        assert_eq!(rows.iter().filter(|row| row.first_in_block).count(), 1);
+    }
+
+    #[test]
+    fn new_agent_header_has_one_blank_separator_after_human_text() {
+        let mut transcript = Transcript::default();
+        transcript.append(BlockKind::Human, "You: hello", false);
+        transcript.append(BlockKind::Agent, "Codex: [12:05] hello back", false);
+
+        let rows = transcript.viewport(120, 0, 10, 0);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].text, "You: hello");
+        assert!(rows[1].text.is_empty());
+        assert_eq!(rows[2].text, "Codex: [12:05]");
+        assert_eq!(rows[3].text, "hello back");
+    }
+
+    #[test]
+    fn tool_blocks_never_materialize_conversation_rows() {
+        let mut transcript = Transcript::default();
+        let first = transcript.append(BlockKind::Tool, "Read settings", true);
+        let second = transcript.append(BlockKind::Tool, "Search commands", true);
+        let third = transcript.append(BlockKind::Tool, "Run tests\nverbose output", true);
+
+        assert_eq!(transcript.row_count(120), 0);
+        assert_eq!(transcript.block_row(120, first), Some(0));
+        assert_eq!(transcript.block_row(120, second), Some(0));
+        assert_eq!(transcript.block_row(120, third), Some(0));
+        assert!(transcript.viewport(120, 0, 3, 0).is_empty());
+
+        assert!(transcript.set_collapsed(third, false));
+        assert_eq!(transcript.row_count(120), 0);
+        assert!(transcript.markdown().contains("Run tests\nverbose output"));
+    }
+
+    #[test]
+    fn hidden_tools_do_not_shift_visible_detail_positions() {
+        let mut transcript = Transcript::default();
+        transcript.append(BlockKind::Tool, "Read settings", true);
+        let expanded = transcript.append(BlockKind::Tool, "Visible output", false);
+        transcript.append(BlockKind::Tool, "Run tests", true);
+        transcript.append(BlockKind::Thought, "Checking result", true);
+
+        assert_eq!(transcript.row_count(120), 1);
+        assert_eq!(transcript.block_row(120, expanded), Some(0));
+    }
+
+    #[test]
+    fn collapsed_notice_rows_are_truncated_when_width_is_tight() {
+        let mut transcript = Transcript::default();
+        transcript.append(BlockKind::Notice, "a long and unimportant notice", true);
+
+        let rows = transcript.viewport(12, 0, 1, 0);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text.chars().count(), 12);
     }
 
     #[test]

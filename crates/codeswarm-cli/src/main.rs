@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::VecDeque,
     ffi::OsStr,
     io::{Write, stdout},
     path::{Path, PathBuf},
@@ -10,7 +10,7 @@ use std::{
 
 use codeswarm_adapters::{
     AcpAdapter, AdapterError, AdapterHost, AdapterResult, AgentAdapter, AgyAdapter, RelayHost,
-    parse_command_line,
+    RelayPermissionAnswer, parse_command_line,
 };
 use codeswarm_core::PermissionAnswer;
 use codeswarm_core::agents::{AdapterKind, AgentDefinition, catalog_from_settings};
@@ -63,6 +63,45 @@ fn terminal_capture_enabled() -> bool {
     )
 }
 
+fn mouse_scroll_delta(kind: MouseEventKind) -> Option<isize> {
+    match kind {
+        MouseEventKind::ScrollUp => Some(-3),
+        MouseEventKind::ScrollDown => Some(3),
+        _ => None,
+    }
+}
+
+fn apply_mouse_scroll(app: &mut App, kind: MouseEventKind, width: usize, height: usize) -> bool {
+    let Some(delta) = mouse_scroll_delta(kind) else {
+        return false;
+    };
+    app.scroll_by(delta, width, height);
+    true
+}
+
+fn apply_navigation_scroll(app: &mut App, key: KeyCode, width: usize, height: usize) -> bool {
+    let delta = match key {
+        KeyCode::Up => -1,
+        KeyCode::Down => 1,
+        _ => return false,
+    };
+    app.scroll_by(delta, width, height);
+    true
+}
+
+fn restore_mouse_after_selection_window(
+    output: &mut impl Write,
+    deadline: &mut Option<Instant>,
+    now: Instant,
+) -> std::io::Result<bool> {
+    if !deadline.is_some_and(|deadline| now >= deadline) {
+        return Ok(false);
+    }
+    execute!(output, EnableMouseCapture)?;
+    *deadline = None;
+    Ok(true)
+}
+
 /// Own terminal modes from setup through teardown. Drop is the last line of
 /// defense for early-return and panic paths, which is especially important
 /// when CodeSwarm runs inside a long-lived tmux pane.
@@ -75,15 +114,19 @@ impl TerminalSession {
     fn enter() -> std::io::Result<Self> {
         enable_raw_mode()?;
         let mut session = Self {
-            // tmux owns mouse/focus routing for its client. Avoid changing
-            // those modes from a nested application; keyboard input remains
-            // fully available and raw mode is still restored by this guard.
+            // tmux owns focus/title routing. Mouse reporting remains enabled
+            // for wheel and footer taps; terminals retain Shift/long-press
+            // as their native text-selection gesture.
             capture_enabled: terminal_capture_enabled(),
             active: true,
         };
         let mut output = stdout();
+        if let Err(error) = execute!(output, EnableMouseCapture) {
+            let _ = session.restore();
+            return Err(error);
+        }
         if session.capture_enabled
-            && let Err(error) = execute!(output, EnableFocusChange, EnableMouseCapture)
+            && let Err(error) = execute!(output, EnableFocusChange)
         {
             let _ = session.restore();
             return Err(error);
@@ -108,14 +151,16 @@ impl TerminalSession {
             execute!(output, Show)
         };
         let capture_result = if self.capture_enabled {
-            execute!(output, DisableFocusChange, DisableMouseCapture)
+            execute!(output, DisableFocusChange)
         } else {
             Ok(())
         };
+        let mouse_result = execute!(output, DisableMouseCapture);
         let screen_result = execute!(output, LeaveAlternateScreen);
         let raw_result = disable_raw_mode();
         let result = terminal_result
             .and(capture_result)
+            .and(mouse_result)
             .and(screen_result)
             .and(raw_result);
         // A failed write may be transient. Keep the guard armed so Drop gets
@@ -144,7 +189,10 @@ enum AdapterControl {
         slot: usize,
         prompt: String,
     },
-    Add(AgentSpec),
+    Add {
+        spec: AgentSpec,
+        identity: String,
+    },
     Permission {
         slot: usize,
         request_id: String,
@@ -219,6 +267,17 @@ fn collaboration_strategy(label: &str) -> CollaborationStrategy {
     }
 }
 
+fn canonical_mode_policy(policy: &str) -> String {
+    match policy {
+        "plan" => "codeswarm:mode:plan",
+        "default" | "manual" => "codeswarm:mode:manual",
+        "accept-edits" => "codeswarm:mode:accept-edits",
+        "full-access" | "auto" | "autopilot" => "codeswarm:mode:full-access",
+        other => other,
+    }
+    .to_owned()
+}
+
 fn normalize_selected_slot(app: &App, selected: Option<usize>) -> Option<usize> {
     let active = app.active_roster_slots();
     match selected {
@@ -250,6 +309,8 @@ enum Launch {
     },
     Roster {
         specs: Vec<AgentSpec>,
+        identities: Vec<String>,
+        owner_session_id: Option<String>,
         prompt: Option<String>,
         first_slot: usize,
         max_rounds: usize,
@@ -260,6 +321,16 @@ enum Launch {
 enum AgentSpec {
     Agy(String),
     Acp(String),
+}
+
+fn agent_spec_command(spec: &AgentSpec) -> &str {
+    match spec {
+        AgentSpec::Agy(command) | AgentSpec::Acp(command) => command,
+    }
+}
+
+fn agent_spec_identity(spec: &AgentSpec) -> String {
+    catalog_identity_for_command(agent_spec_command(spec))
 }
 
 fn main() -> std::io::Result<()> {
@@ -335,16 +406,19 @@ fn main() -> std::io::Result<()> {
         }
         Launch::Roster {
             specs,
+            identities,
+            owner_session_id,
             prompt,
             first_slot,
             max_rounds,
         } => run_roster(
             &mut terminal,
             specs,
+            identities,
+            owner_session_id,
             prompt,
             first_slot,
             max_rounds,
-            resume_requested,
         ),
     };
     let restore_result = terminal_session.restore();
@@ -507,6 +581,7 @@ fn parse_named_agent_launch(arguments: &[String]) -> Option<Launch> {
         .unwrap_or_default();
     let catalog = catalog_from_settings(&settings);
     let mut specs = Vec::new();
+    let mut identities = Vec::new();
     let mut first_slot = 0;
     let mut max_rounds = 100;
     let mut prompt = None;
@@ -524,6 +599,7 @@ fn parse_named_agent_launch(arguments: &[String]) -> Option<Launch> {
                                 .iter()
                                 .any(|alias| alias.eq_ignore_ascii_case(&name)))
                 })?;
+                identities.push(agent.identity.clone());
                 specs.push(agent_spec(agent));
                 index += 2;
             }
@@ -558,6 +634,8 @@ fn parse_named_agent_launch(arguments: &[String]) -> Option<Launch> {
     }
     Some(Launch::Roster {
         specs,
+        identities,
+        owner_session_id: None,
         prompt,
         first_slot,
         max_rounds,
@@ -573,19 +651,38 @@ fn bare_launch() -> Launch {
 
 fn resume_launch() -> std::io::Result<Launch> {
     let cwd = std::env::current_dir()?;
-    let metadata = SessionMetadataStore::open(session_metadata_path_for(&cwd))
-        .read()
-        .map_err(|error| std::io::Error::other(error.to_string()))?
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "No resumable CodeSwarm session for this project",
-            )
-        })?;
+    let current_path = session_metadata_path_for(&cwd);
+    let loaded = load_session_metadata_candidates(session_metadata_candidates(&cwd))?;
+    let (metadata, source_path) = loaded.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "No resumable CodeSwarm session for this project",
+        )
+    })?;
     let settings = settings_path()
         .and_then(|path| std::fs::read_to_string(path).ok())
         .unwrap_or_default();
-    resume_launch_from_metadata(&metadata, &cwd, &settings).map_err(std::io::Error::other)
+    let launch =
+        resume_launch_from_metadata(&metadata, &cwd, &settings).map_err(std::io::Error::other)?;
+    if source_path != current_path {
+        SessionMetadataStore::open(current_path)
+            .write(&metadata)
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+    }
+    Ok(launch)
+}
+
+fn load_session_metadata_candidates(
+    paths: impl IntoIterator<Item = PathBuf>,
+) -> std::io::Result<Option<(SessionMetadata, PathBuf)>> {
+    for path in paths {
+        match SessionMetadataStore::open(&path).read() {
+            Ok(Some(metadata)) => return Ok(Some((metadata.metadata, path))),
+            Ok(None) => {}
+            Err(error) => return Err(std::io::Error::other(error.to_string())),
+        }
+    }
+    Ok(None)
 }
 
 fn resume_launch_from_metadata(
@@ -607,7 +704,7 @@ fn resume_launch_from_metadata(
     if metadata
         .get("agent_supports_load_session")
         .and_then(serde_json::Value::as_bool)
-        != Some(true)
+        == Some(false)
         || metadata
             .get("owner_session_id")
             .or_else(|| metadata.get("agent_session_id"))
@@ -621,17 +718,51 @@ fn resume_launch_from_metadata(
         .and_then(serde_json::Value::as_array)
         .ok_or_else(|| "Saved session has no roster".to_owned())?;
     let catalog = catalog_from_settings(settings);
-    let specs = identities
+    let saved_launch_specs = metadata
+        .get("roster_launch_specs")
+        .and_then(serde_json::Value::as_array);
+    let saved_identities = identities
         .iter()
         .map(|identity| {
+            identity
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| "Saved session roster is invalid".to_owned())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let specs = identities
+        .iter()
+        .enumerate()
+        .map(|(index, identity)| {
             let identity = identity
                 .as_str()
                 .ok_or_else(|| "Saved session roster is invalid".to_owned())?;
-            catalog
+            if let Some(spec) = catalog
                 .iter()
                 .find(|agent| agent.active && agent.identity.eq_ignore_ascii_case(identity))
                 .map(agent_spec)
-                .ok_or_else(|| format!("Saved agent is no longer available: {identity}"))
+            {
+                return Ok(spec);
+            }
+            let saved = saved_launch_specs
+                .and_then(|specs| specs.get(index))
+                .and_then(serde_json::Value::as_object)
+                .ok_or_else(|| format!("Saved agent is no longer available: {identity}"))?;
+            let protocol = saved
+                .get("protocol")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| "Saved agent protocol is invalid".to_owned())?;
+            let command = saved
+                .get("command")
+                .and_then(serde_json::Value::as_str)
+                .filter(|command| !command.trim().is_empty())
+                .ok_or_else(|| "Saved agent command is invalid".to_owned())?
+                .to_owned();
+            match protocol.to_ascii_lowercase().as_str() {
+                "native" | "agy" => Ok(AgentSpec::Agy(command)),
+                "acp" => Ok(AgentSpec::Acp(command)),
+                _ => Err(format!("Saved agent protocol is unsupported: {protocol}")),
+            }
         })
         .collect::<Result<Vec<_>, _>>()?;
     if specs.is_empty() {
@@ -639,6 +770,12 @@ fn resume_launch_from_metadata(
     }
     Ok(Launch::Roster {
         specs,
+        identities: saved_identities,
+        owner_session_id: metadata
+            .get("owner_session_id")
+            .or_else(|| metadata.get("agent_session_id"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
         prompt: None,
         first_slot: 0,
         max_rounds: 100,
@@ -670,6 +807,8 @@ fn bare_launch_from_settings(settings: &str) -> Launch {
             } else {
                 Launch::Roster {
                     specs,
+                    identities,
+                    owner_session_id: None,
                     prompt: None,
                     first_slot: 0,
                     max_rounds: 100,
@@ -757,8 +896,11 @@ fn parse_roster_launch(arguments: &[String]) -> Option<Launch> {
     if specs.is_empty() || first_slot >= specs.len() {
         return None;
     }
+    let identities = specs.iter().map(agent_spec_identity).collect();
     Some(Launch::Roster {
         specs,
+        identities,
+        owner_session_id: None,
         prompt: Some(prompt?),
         first_slot,
         max_rounds,
@@ -779,26 +921,31 @@ fn parse_agent_spec(value: &str) -> Option<AgentSpec> {
 
 /// Resolve either the explicit `agy:COMMAND`/`acp:COMMAND` form or an active
 /// catalog identity, short name, or alias for live roster additions.
-fn resolve_live_agent_spec(value: &str) -> Option<AgentSpec> {
-    parse_agent_spec(value).or_else(|| {
-        let settings = settings_path()
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .unwrap_or_default();
-        let query = value.trim();
-        catalog_from_settings(&settings)
-            .into_iter()
-            .find(|agent| {
-                agent.active
-                    && (agent.identity.eq_ignore_ascii_case(query)
-                        || agent.short_name.eq_ignore_ascii_case(query)
-                        || agent.name.eq_ignore_ascii_case(query)
-                        || agent
-                            .aliases
-                            .iter()
-                            .any(|alias| alias.eq_ignore_ascii_case(query)))
-            })
-            .map(|agent| agent_spec(&agent))
-    })
+fn resolve_live_agent_spec(value: &str) -> Option<(AgentSpec, String)> {
+    parse_agent_spec(value)
+        .map(|spec| {
+            let identity = agent_spec_command(&spec).to_owned();
+            (spec, identity)
+        })
+        .or_else(|| {
+            let settings = settings_path()
+                .and_then(|path| std::fs::read_to_string(path).ok())
+                .unwrap_or_default();
+            let query = value.trim();
+            catalog_from_settings(&settings)
+                .into_iter()
+                .find(|agent| {
+                    agent.active
+                        && (agent.identity.eq_ignore_ascii_case(query)
+                            || agent.short_name.eq_ignore_ascii_case(query)
+                            || agent.name.eq_ignore_ascii_case(query)
+                            || agent
+                                .aliases
+                                .iter()
+                                .any(|alias| alias.eq_ignore_ascii_case(query)))
+                })
+                .map(|agent| (agent_spec(&agent), agent.identity))
+        })
 }
 
 fn display_agent_name(command: &str) -> String {
@@ -882,6 +1029,7 @@ fn standalone_session_metadata(
     cwd: &Path,
     name: &str,
     identity: &str,
+    command: &str,
     adapter: &dyn AgentAdapter,
 ) -> SessionMetadata {
     let mut data = serde_json::Map::new();
@@ -890,6 +1038,10 @@ fn standalone_session_metadata(
         serde_json::Value::String(cwd.display().to_string()),
     );
     data.insert("roster".into(), serde_json::json!([identity]));
+    data.insert(
+        "roster_launch_specs".into(),
+        serde_json::json!([{"protocol": adapter.protocol(), "command": command}]),
+    );
     data.insert("owner".into(), serde_json::Value::String(name.to_owned()));
     data.insert("title".into(), serde_json::Value::String(name.to_owned()));
     data.insert("agent".into(), serde_json::Value::String(name.to_owned()));
@@ -931,10 +1083,13 @@ fn queue_standalone_metadata(
     cwd: &Path,
     name: &str,
     identity: &str,
+    command: &str,
     adapter: &dyn AgentAdapter,
 ) {
     if let Some(writer) = writer {
-        let _ = writer.write(standalone_session_metadata(cwd, name, identity, adapter));
+        let _ = writer.write(standalone_session_metadata(
+            cwd, name, identity, command, adapter,
+        ));
     }
 }
 
@@ -1018,12 +1173,34 @@ fn run_store(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>) -> std:
                             app.set_store_directory(path.display().to_string());
                             app.set_store_status(format!("Workspace: {}", path.display()));
                         }
-                        Err(error) => app.set_store_status(format!("Directory failed: {error}")),
+                        Err(error) => {
+                            app.set_store_directory(
+                                std::env::current_dir()
+                                    .unwrap_or_else(|_| PathBuf::from("."))
+                                    .display()
+                                    .to_string(),
+                            );
+                            app.set_store_status(format!("Directory failed: {error}"));
+                        }
                     },
                     Ok(path) => {
+                        app.set_store_directory(
+                            std::env::current_dir()
+                                .unwrap_or_else(|_| PathBuf::from("."))
+                                .display()
+                                .to_string(),
+                        );
                         app.set_store_status(format!("Not a directory: {}", path.display()))
                     }
-                    Err(error) => app.set_store_status(format!("Directory failed: {error}")),
+                    Err(error) => {
+                        app.set_store_directory(
+                            std::env::current_dir()
+                                .unwrap_or_else(|_| PathBuf::from("."))
+                                .display()
+                                .to_string(),
+                        );
+                        app.set_store_status(format!("Directory failed: {error}"));
+                    }
                 }
             }
             continue;
@@ -1079,7 +1256,7 @@ fn run_store(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>) -> std:
                     })
                     .map(agent_spec)
                     .collect::<Vec<_>>();
-                return run_roster(terminal, specs, None, 0, 100, false);
+                return run_roster(terminal, specs, identities, None, None, 0, 100);
             }
             StoreAction::Close => return Ok(()),
             StoreAction::Directory(_) => {}
@@ -1092,11 +1269,38 @@ fn command_available(command: &str) -> bool {
     let Ok((program, _)) = parse_command_line(command) else {
         return false;
     };
-    !program.is_empty()
-        && std::process::Command::new("which")
-            .arg(program)
-            .status()
-            .is_ok_and(|status| status.success())
+    program_available(&program, std::env::var_os("PATH").as_deref())
+}
+
+fn program_available(program: &str, path: Option<&OsStr>) -> bool {
+    if program.is_empty() {
+        return false;
+    }
+    let program_path = Path::new(program);
+    if program_path.is_absolute() || program_path.components().count() > 1 {
+        return executable_file(program_path);
+    }
+    path.into_iter()
+        .flat_map(std::env::split_paths)
+        .any(|directory| executable_file(&directory.join(program)))
+}
+
+fn executable_file(path: &Path) -> bool {
+    let Ok(metadata) = path.metadata() else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 fn save_roster(identities: &[String]) -> std::io::Result<()> {
@@ -1204,7 +1408,11 @@ fn load_config_agents(app: &mut App) {
         .and_then(|path| std::fs::read_to_string(path).ok())
         .unwrap_or_default();
     let saved = parse_saved_roster(&settings);
-    let current_names = app.raw_agent_names();
+    let current_identities = app
+        .active_roster_slots()
+        .into_iter()
+        .filter_map(|slot| app.agent_identity(slot).map(str::to_owned))
+        .collect::<Vec<_>>();
     let mut catalog = codeswarm_core::agents::active_catalog(catalog_from_settings(&settings));
     catalog.sort_by_key(|agent| {
         saved
@@ -1218,9 +1426,9 @@ fn load_config_agents(app: &mut App) {
             let selected = saved
                 .iter()
                 .any(|identity| identity.eq_ignore_ascii_case(&agent.identity))
-                || current_names
+                || current_identities
                     .iter()
-                    .any(|name| name.eq_ignore_ascii_case(&agent.name));
+                    .any(|identity| identity.eq_ignore_ascii_case(&agent.identity));
             StoreAgent {
                 identity: agent.identity,
                 name: agent.name,
@@ -1246,10 +1454,16 @@ fn live_slot_name(app: &App, slot: usize) -> String {
     app.raw_agent_names().get(slot).cloned().unwrap_or_default()
 }
 
-fn find_live_slot(app: &App, name: &str) -> Option<usize> {
+fn live_slot_identity(app: &App, slot: usize) -> String {
+    app.agent_identity(slot)
+        .map(str::to_owned)
+        .unwrap_or_else(|| live_slot_name(app, slot))
+}
+
+fn find_live_slot(app: &App, identity: &str) -> Option<usize> {
     app.active_roster_slots()
         .into_iter()
-        .find(|slot| live_slot_name(app, *slot).eq_ignore_ascii_case(name))
+        .find(|slot| live_slot_identity(app, *slot).eq_ignore_ascii_case(identity))
 }
 
 /// Apply a saved catalog roster to an idle live session using the same
@@ -1259,9 +1473,8 @@ fn find_live_slot(app: &App, name: &str) -> Option<usize> {
 fn reconcile_config_roster(
     app: &mut App,
     controls: &tokio::sync::mpsc::UnboundedSender<AdapterControl>,
-    pending_adds: &mut BTreeSet<usize>,
-    pending_owner: &mut Option<usize>,
-) -> Result<(), String> {
+    pending_owner: &mut Option<String>,
+) -> Result<bool, String> {
     let desired = app
         .config_agents()
         .iter()
@@ -1274,61 +1487,74 @@ fn reconcile_config_roster(
     if app.agent_count() < 2 {
         // Solo adapter loops intentionally do not host live roster controls;
         // persist the catalog choice for the next multi-agent launch.
-        app.mark_config_roster_saved();
-        return Ok(());
+        return Ok(true);
+    }
+    if pending_owner.is_some() {
+        return Ok(false);
     }
 
     // The first selected identity is the owner. If it is already present in
     // a peer slot, promote it before dropping any other selected peer.
-    let desired_owner = &desired[0].name;
-    if !live_slot_name(app, 0).eq_ignore_ascii_case(desired_owner) {
+    let desired_owner = &desired[0].identity;
+    if !live_slot_identity(app, 0).eq_ignore_ascii_case(desired_owner) {
         if let Some(peer_slot) = find_live_slot(app, desired_owner) {
             controls
                 .send(AdapterControl::Promote(peer_slot))
                 .map_err(|_| "unable to queue owner transfer".to_owned())?;
-            if !app.promote_agent(peer_slot) {
-                return Err("owner transfer target is not active".into());
-            }
+            return Ok(false);
         } else {
             // Match the Python coordinator's two-phase behavior: a catalog
             // entry selected as the new owner is started as a normal peer,
             // then promoted only after its Ready event proves the adapter is
             // usable. The add loop below records the slot for that handoff.
-            *pending_owner = None;
+            let agent = &desired[0];
+            let spec = if agent.adapter.eq_ignore_ascii_case("native") {
+                AgentSpec::Agy(agent.command.clone())
+            } else {
+                AgentSpec::Acp(agent.command.clone())
+            };
+            *pending_owner = Some(agent.identity.clone());
+            controls
+                .send(AdapterControl::Add {
+                    spec,
+                    identity: agent.identity.clone(),
+                })
+                .map_err(|_| "unable to queue new owner".to_owned())?;
+            return Ok(false);
         }
     }
 
     // Drop catalog peers removed from the desired roster. Ad-hoc names are
     // intentionally retained because they have no catalog identity to map.
-    let desired_names = desired
+    let desired_identities = desired
         .iter()
-        .map(|agent| agent.name.to_ascii_lowercase())
+        .map(|agent| agent.identity.to_ascii_lowercase())
         .collect::<std::collections::BTreeSet<_>>();
     for slot in app
         .active_roster_slots()
         .into_iter()
         .filter(|slot| *slot > 0)
     {
-        let name = live_slot_name(app, slot);
+        let identity = live_slot_identity(app, slot);
         if app
             .config_agents()
             .iter()
-            .any(|agent| agent.name.eq_ignore_ascii_case(&name))
-            && !desired_names.contains(&name.to_ascii_lowercase())
+            .any(|agent| agent.identity.eq_ignore_ascii_case(&identity))
+            && !desired_identities.contains(&identity.to_ascii_lowercase())
         {
             controls
                 .send(AdapterControl::Drop(slot))
                 .map_err(|_| "unable to queue agent removal".to_owned())?;
-            app.mark_agent_dropped(slot);
+            return Ok(false);
         }
     }
 
     // Add selected catalog entries not represented by a live display name.
-    for (position, agent) in desired.iter().enumerate() {
+    for agent in &desired {
         if app
             .active_roster_slots()
             .into_iter()
-            .any(|slot| live_slot_name(app, slot).eq_ignore_ascii_case(&agent.name))
+            .any(|slot| live_slot_identity(app, slot).eq_ignore_ascii_case(&agent.identity))
         {
             continue;
         }
@@ -1337,23 +1563,13 @@ fn reconcile_config_roster(
         } else {
             AgentSpec::Acp(agent.command.clone())
         };
-        let slot = app.agent_count();
-        if position == 0 && !live_slot_name(app, 0).eq_ignore_ascii_case(&agent.name) {
-            *pending_owner = Some(slot);
-        }
         controls
-            .send(AdapterControl::Add(spec))
+            .send(AdapterControl::Add {
+                spec,
+                identity: agent.identity.clone(),
+            })
             .map_err(|_| "unable to queue agent addition".to_owned())?;
-        app.set_agent_name(slot, agent.name.clone());
-        pending_adds.insert(slot);
-    }
-
-    // Wait for the new owner's Ready event before reordering or dropping
-    // surrounding slots; until then slot zero still represents the old
-    // owner and any eager swap would invert the eventual promotion.
-    if pending_owner.is_some() {
-        app.mark_config_roster_saved();
-        return Ok(());
+        return Ok(false);
     }
 
     // Reorder the currently represented desired agents. Pending additions are
@@ -1366,17 +1582,35 @@ fn reconcile_config_roster(
         };
         let Some(found_slot) = slots
             .into_iter()
-            .find(|slot| live_slot_name(app, *slot).eq_ignore_ascii_case(&agent.name))
+            .find(|slot| live_slot_identity(app, *slot).eq_ignore_ascii_case(&agent.identity))
         else {
             continue;
         };
-        if found_slot != target_slot && app.swap_agents(target_slot, found_slot) {
+        if found_slot != target_slot {
             controls
                 .send(AdapterControl::Swap(target_slot, found_slot))
                 .map_err(|_| "unable to queue roster reorder".to_owned())?;
+            return Ok(false);
         }
     }
-    app.mark_config_roster_saved();
+    Ok(true)
+}
+
+fn validate_config_roster(app: &App) -> Result<(), String> {
+    let selected = app
+        .config_agents()
+        .iter()
+        .filter(|agent| agent.selected)
+        .collect::<Vec<_>>();
+    if selected.is_empty() {
+        return Err("select at least one agent for the roster".into());
+    }
+    if let Some(agent) = selected
+        .into_iter()
+        .find(|agent| !agent.available || !command_available(&agent.command))
+    {
+        return Err(format!("Not detected: {}", agent.name));
+    }
     Ok(())
 }
 
@@ -1509,6 +1743,7 @@ fn run_agy_command(
     let mut app = App::default();
     let name = display_agent_name(command);
     app.set_agent_name(0, name.clone());
+    app.set_agent_identity(0, catalog_identity_for_command(command));
     app.set_header(name, "starting");
     if let Some(prompt) = initial_prompt {
         app.record_human_message(&prompt, false);
@@ -1539,6 +1774,7 @@ fn run_acp_program(
     let mut app = App::default();
     let name = display_agent_name(&program);
     app.set_agent_name(0, name.clone());
+    app.set_agent_identity(0, catalog_identity_for_command(&program));
     app.set_header(name, "starting");
     if let Some(prompt) = initial_prompt {
         app.record_human_message(&prompt, false);
@@ -1552,15 +1788,23 @@ fn run_acp_program(
 fn run_roster(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     specs: Vec<AgentSpec>,
+    identities: Vec<String>,
+    owner_session_id: Option<String>,
     prompt: Option<String>,
     first_slot: usize,
     max_rounds: usize,
-    resume: bool,
 ) -> std::io::Result<()> {
     if specs.len() == 1 {
         return match &specs[0] {
-            AgentSpec::Agy(command) => run_agy_command(terminal, prompt, command, resume),
-            AgentSpec::Acp(program) => run_acp_program(terminal, program.clone(), prompt, resume),
+            AgentSpec::Agy(command) => {
+                run_agy_command(terminal, prompt, command, owner_session_id.is_some())
+            }
+            AgentSpec::Acp(program) => run_acp_program(
+                terminal,
+                program.clone(),
+                prompt,
+                owner_session_id.is_some(),
+            ),
         };
     }
     let mut app = App::default();
@@ -1569,12 +1813,22 @@ fn run_roster(
             AgentSpec::Agy(command) | AgentSpec::Acp(command) => command,
         };
         app.set_agent_name(slot, display_agent_name(name));
+        if let Some(identity) = identities.get(slot) {
+            app.set_agent_identity(slot, identity.clone());
+        }
     }
     if let Some(prompt) = prompt.as_ref() {
         app.record_human_message(prompt, false);
     }
-    let (events, controls, worker) = spawn_relay(specs, prompt, first_slot, max_rounds, resume);
-    app.set_header("CodeSwarm roster", "starting");
+    let (events, controls, worker) = spawn_relay(
+        specs,
+        identities,
+        owner_session_id,
+        prompt,
+        first_slot,
+        max_rounds,
+    );
+    app.set_header(app.agent_name(first_slot), "starting");
     let shutdown = controls.clone();
     let result = run_terminal(
         terminal,
@@ -1593,13 +1847,17 @@ fn stop_worker(
 ) {
     let _ = shutdown.send(AdapterControl::Stop);
     let Some(worker) = worker else { return };
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !worker.is_finished() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(10));
+    // Release the user's terminal before waiting for complete process-tree
+    // cleanup. Shutdown may be proportional to an unlimited roster, but it
+    // must never leave the screen/raw mode captured while it finishes.
+    let _ = disable_raw_mode();
+    let mut output = stdout();
+    let _ = execute!(output, LeaveAlternateScreen, Show);
+    if terminal_capture_enabled() {
+        let _ = execute!(output, DisableFocusChange);
     }
-    if worker.is_finished() {
-        let _ = worker.join();
-    }
+    let _ = execute!(output, DisableMouseCapture);
+    let _ = worker.join();
 }
 
 fn spawn_agy_command(
@@ -1674,6 +1932,7 @@ fn run_agy_task(
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_io()
+        .enable_time()
         .build()
     {
         Ok(runtime) => runtime,
@@ -1688,7 +1947,9 @@ fn run_agy_task(
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let name = display_agent_name(&command);
         let identity = catalog_identity_for_command(&command);
-        let session_id = resume.then(|| load_owner_session_id(&cwd, &name)).flatten();
+        let session_id = resume
+            .then(|| load_owner_session_id(&cwd, &name, &identity))
+            .flatten();
         let mut adapter = session_id.map_or_else(
             || AgyAdapter::new(0, cwd.clone(), command.clone()),
             |session_id| AgyAdapter::with_session_id(0, cwd.clone(), command.clone(), session_id),
@@ -1700,7 +1961,23 @@ fn run_agy_task(
             let _ = sender.send(Err(error));
             return;
         }
-        queue_standalone_metadata(metadata_writer.as_ref(), &cwd, &name, &identity, &adapter);
+        if adapter.capabilities().supports_modes
+            && let Err(error) = adapter
+                .set_mode(codeswarm_core::policy::DEFAULT_POLICY_ID.into())
+                .await
+        {
+            let _ = sender.send(Err(error));
+            let _ = adapter.stop().await;
+            return;
+        }
+        queue_standalone_metadata(
+            metadata_writer.as_ref(),
+            &cwd,
+            &name,
+            &identity,
+            &command,
+            &adapter,
+        );
         if let Some(prompt) = prompt
             && let Err(error) = adapter.send_prompt(prompt).await
         {
@@ -1731,6 +2008,7 @@ fn run_agy_task(
                                         &cwd,
                                         &name,
                                         &identity,
+                                        &command,
                                         &adapter,
                                     );
                                 }
@@ -1774,7 +2052,7 @@ fn run_agy_task(
                     Some(AdapterControl::Drop(_))
                     | Some(AdapterControl::Promote(_))
                     | Some(AdapterControl::Swap(_, _))
-                    | Some(AdapterControl::Add(_)) => {}
+                    | Some(AdapterControl::Add { .. }) => {}
                     Some(AdapterControl::Queue { .. })
                     | Some(AdapterControl::Direct { .. })
                     | Some(AdapterControl::SetStrategy(_)) => {}
@@ -1825,6 +2103,7 @@ fn run_acp_task(
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_io()
+        .enable_time()
         .build()
     {
         Ok(runtime) => runtime,
@@ -1843,7 +2122,9 @@ fn run_acp_task(
             .join(" ");
         let name = display_agent_name(&command);
         let identity = catalog_identity_for_command(&command);
-        let session_id = resume.then(|| load_owner_session_id(&cwd, &name)).flatten();
+        let session_id = resume
+            .then(|| load_owner_session_id(&cwd, &name, &identity))
+            .flatten();
         let mut adapter = session_id.map_or_else(
             || AcpAdapter::new(0, cwd.clone(), program.clone(), args.clone()),
             |session_id| {
@@ -1863,7 +2144,23 @@ fn run_acp_task(
             let _ = sender.send(Err(error));
             return;
         }
-        queue_standalone_metadata(metadata_writer.as_ref(), &cwd, &name, &identity, &adapter);
+        if adapter.capabilities().supports_modes
+            && let Err(error) = adapter
+                .set_mode(codeswarm_core::policy::DEFAULT_POLICY_ID.into())
+                .await
+        {
+            let _ = sender.send(Err(error));
+            let _ = adapter.stop().await;
+            return;
+        }
+        queue_standalone_metadata(
+            metadata_writer.as_ref(),
+            &cwd,
+            &name,
+            &identity,
+            &command,
+            &adapter,
+        );
         if let Some(prompt) = prompt
             && let Err(error) = adapter.send_prompt(prompt).await
         {
@@ -1894,6 +2191,7 @@ fn run_acp_task(
                                         &cwd,
                                         &name,
                                         &identity,
+                                        &command,
                                         &adapter,
                                     );
                                 }
@@ -1937,7 +2235,7 @@ fn run_acp_task(
                     Some(AdapterControl::Drop(_))
                     | Some(AdapterControl::Promote(_))
                     | Some(AdapterControl::Swap(_, _))
-                    | Some(AdapterControl::Add(_)) => {}
+                    | Some(AdapterControl::Add { .. }) => {}
                     Some(AdapterControl::Queue { .. })
                     | Some(AdapterControl::Direct { .. })
                     | Some(AdapterControl::SetStrategy(_)) => {}
@@ -1954,10 +2252,11 @@ fn run_acp_task(
 
 fn spawn_relay(
     specs: Vec<AgentSpec>,
+    identities: Vec<String>,
+    owner_session_id: Option<String>,
     prompt: Option<String>,
     first_slot: usize,
     max_rounds: usize,
-    resume: bool,
 ) -> (
     Receiver<AdapterResult<AgentEvent>>,
     tokio::sync::mpsc::UnboundedSender<AdapterControl>,
@@ -1970,10 +2269,11 @@ fn spawn_relay(
             sender,
             control_receiver,
             specs,
+            identities,
+            owner_session_id,
             prompt,
             first_slot,
             max_rounds,
-            resume,
         )
     });
     (receiver, controls, worker)
@@ -1987,7 +2287,8 @@ async fn run_relay_turn_with_controls(
     first_slot: usize,
 ) -> (bool, Vec<AdapterControl>, Option<RelayDecision>) {
     let cancellation = relay.cancellation();
-    let turn = relay.run_turn(task, first_slot);
+    let (permission_sender, mut permission_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let turn = relay.run_turn_with_permissions(task, first_slot, &mut permission_receiver);
     tokio::pin!(turn);
     let mut deferred = Vec::new();
     let mut stopping = false;
@@ -1996,6 +2297,20 @@ async fn run_relay_turn_with_controls(
             result = &mut turn => break result,
             command = controls.recv(), if !stopping => match command {
                 Some(AdapterControl::Cancel) => cancellation.request(),
+                Some(AdapterControl::Permission { slot, request_id, answer }) => {
+                    if let Err(error) = permission_sender.send(RelayPermissionAnswer {
+                        slot,
+                        request_id,
+                        answer,
+                    }) {
+                        let permission = error.0;
+                        deferred.push(AdapterControl::Permission {
+                            slot: permission.slot,
+                            request_id: permission.request_id,
+                            answer: permission.answer,
+                        });
+                    }
+                }
                 Some(AdapterControl::Stop) | None => {
                     stopping = true;
                     cancellation.request();
@@ -2031,11 +2346,26 @@ async fn run_relay_sequence_with_controls(
     loop {
         let (stopping, deferred, decision) =
             run_relay_turn_with_controls(relay, controls, sender, task, first_slot).await;
-        if stopping || !deferred.is_empty() {
-            return (stopping, deferred);
+        if stopping {
+            return (true, deferred);
+        }
+        let mut blocking = Vec::new();
+        for command in deferred {
+            match command {
+                AdapterControl::SetStrategy(strategy) => relay.set_strategy(strategy),
+                AdapterControl::SetMode(mode) => {
+                    if let Err(error) = relay.set_policy(mode).await {
+                        let _ = sender.send(Err(error));
+                    }
+                }
+                command => blocking.push(command),
+            }
+        }
+        if !blocking.is_empty() {
+            return (false, blocking);
         }
         if !matches!(decision, Some(RelayDecision::Dispatch { .. })) {
-            return (false, deferred);
+            return (false, blocking);
         }
         // The first invocation carries the human task. Subsequent invocations
         // let Relay choose its next slot and use the prior response/context.
@@ -2043,17 +2373,20 @@ async fn run_relay_sequence_with_controls(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_relay_task(
     sender: Sender<AdapterResult<AgentEvent>>,
     mut controls: tokio::sync::mpsc::UnboundedReceiver<AdapterControl>,
     specs: Vec<AgentSpec>,
+    identities: Vec<String>,
+    owner_session_id: Option<String>,
     prompt: Option<String>,
     first_slot: usize,
     max_rounds: usize,
-    resume: bool,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_io()
+        .enable_time()
         .build()
     {
         Ok(runtime) => runtime,
@@ -2070,13 +2403,16 @@ fn run_relay_task(
                 AgentSpec::Agy(command) | AgentSpec::Acp(command) => display_agent_name(command),
             })
             .collect::<Vec<_>>();
-        let owner_session_id = resume
-            .then(|| {
-                roster_names
-                    .first()
-                    .and_then(|name| load_owner_session_id(&cwd, name))
+        let roster_launch_specs = specs
+            .iter()
+            .map(|spec| {
+                let protocol = match spec {
+                    AgentSpec::Agy(_) => "native",
+                    AgentSpec::Acp(_) => "acp",
+                };
+                (protocol.to_owned(), agent_spec_command(spec).to_owned())
             })
-            .flatten();
+            .collect::<Vec<_>>();
         let hosts = specs
             .into_iter()
             .enumerate()
@@ -2153,22 +2489,8 @@ fn run_relay_task(
             }
         };
         relay.set_roster_names(roster_names);
-        let settings_json = settings_path()
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .unwrap_or_default();
-        let catalog = catalog_from_settings(&settings_json);
-        let identities = relay
-            .roster_names()
-            .iter()
-            .map(|name| {
-                catalog
-                    .iter()
-                    .find(|agent| agent.name.eq_ignore_ascii_case(name))
-                    .map(|agent| agent.identity.clone())
-                    .unwrap_or_else(|| name.clone())
-            })
-            .collect::<Vec<_>>();
         relay.set_roster_identities(identities);
+        relay.set_roster_launch_specs(roster_launch_specs);
         relay.set_session_metadata_workspace(cwd.display().to_string());
         if let Ok(writer) = SessionMetadataStore::open(session_metadata_path_for(&cwd)).buffered() {
             relay.set_session_metadata_writer(writer);
@@ -2291,26 +2613,47 @@ fn run_relay_task(
                 }
                 Some(AdapterControl::Reload(slot)) => {
                     if let Err(error) = relay.reload(slot).await {
-                        let _ = sender.send(Err(error));
+                        let _ = sender.send(Ok(AgentEvent::RosterUpdated {
+                            update: codeswarm_core::RosterUpdate::Rejected {
+                                action: format!("reload agent {slot}"),
+                                detail: error.to_string(),
+                            },
+                        }));
                     }
                 }
                 Some(AdapterControl::Drop(slot)) => {
                     if let Err(error) = relay.drop_agent(slot).await {
-                        let _ = sender.send(Err(error));
+                        let _ = sender.send(Ok(AgentEvent::RosterUpdated {
+                            update: codeswarm_core::RosterUpdate::Rejected {
+                                action: format!("drop agent {slot}"),
+                                detail: error.to_string(),
+                            },
+                        }));
                     }
                 }
                 Some(AdapterControl::Promote(slot)) => {
                     if let Err(error) = relay.promote_owner(slot).await {
-                        let _ = sender.send(Err(error));
+                        let _ = sender.send(Ok(AgentEvent::RosterUpdated {
+                            update: codeswarm_core::RosterUpdate::Rejected {
+                                action: format!("promote agent {slot}"),
+                                detail: error.to_string(),
+                            },
+                        }));
                     }
                 }
                 Some(AdapterControl::Swap(first, second)) => {
                     if let Err(error) = relay.swap_agents(first, second) {
-                        let _ = sender.send(Err(error));
+                        let _ = sender.send(Ok(AgentEvent::RosterUpdated {
+                            update: codeswarm_core::RosterUpdate::Rejected {
+                                action: format!("swap agents {first} and {second}"),
+                                detail: error.to_string(),
+                            },
+                        }));
                     }
                 }
-                Some(AdapterControl::Add(spec)) => {
+                Some(AdapterControl::Add { spec, identity }) => {
                     let slot = relay.next_slot();
+                    let launch_command = agent_spec_command(&spec).to_owned();
                     let adapter = match spec.clone() {
                         AgentSpec::Agy(command) => {
                             Ok(Box::new(AgyAdapter::new(slot, cwd.clone(), command))
@@ -2333,14 +2676,30 @@ fn run_relay_task(
                                     display_agent_name(&command)
                                 }
                             };
-                            if let Err(error) =
-                                relay.add_agent(AdapterHost::new(adapter, None), name).await
+                            if let Err(error) = relay
+                                .add_agent(
+                                    AdapterHost::new(adapter, None),
+                                    name,
+                                    identity,
+                                    launch_command,
+                                )
+                                .await
                             {
-                                let _ = sender.send(Err(error));
+                                let _ = sender.send(Ok(AgentEvent::RosterUpdated {
+                                    update: codeswarm_core::RosterUpdate::Rejected {
+                                        action: "add agent".into(),
+                                        detail: error.to_string(),
+                                    },
+                                }));
                             }
                         }
                         Err(error) => {
-                            let _ = sender.send(Err(error));
+                            let _ = sender.send(Ok(AgentEvent::RosterUpdated {
+                                update: codeswarm_core::RosterUpdate::Rejected {
+                                    action: "add agent".into(),
+                                    detail: error.to_string(),
+                                },
+                            }));
                         }
                     }
                 }
@@ -2373,7 +2732,8 @@ fn run_terminal(
     app.load_prompt_history(load_prompt_history(&history_project_root));
     let completion_candidates = [
         "/add", "/agents", "/cancel", "/clear", "/close", "/collab", "/config", "/diff", "/exit",
-        "/export", "/help", "/mode", "/quit", "/reload", "/drop", "/promote", "/swap",
+        "/export", "/help", "/mode", "/quit", "/reload", "/drop", "/promote", "/select", "/swap",
+        "/to",
     ]
     .into_iter()
     .map(String::from)
@@ -2382,16 +2742,27 @@ fn run_terminal(
     let mut selected_slot = selected_slot;
     let event_log = event_log().ok();
     let mut pending_permission: Option<(usize, String)> = None;
-    let mut synced_mode_slots = std::collections::BTreeSet::new();
-    let mut pending_adds = BTreeSet::new();
-    let mut pending_owner: Option<usize> = None;
+    let mut mode_catalog_slots = std::collections::BTreeSet::new();
+    let mut mode_capable_slots = std::collections::BTreeSet::new();
+    let mut mode_sync_in_flight: Option<String> = None;
+    let mut pending_owner: Option<String> = None;
     let mut pending_owner_requested = false;
+    let mut config_reconcile_pending = false;
+    let mut selection_until: Option<Instant> = None;
     let mut turn_active = false;
     let mut cancel_requested_at: Option<Instant> = None;
     let mut title_blink_at = Instant::now();
     let mut last_terminal_title = String::new();
     let manage_terminal_title = terminal_capture_enabled();
     loop {
+        if restore_mouse_after_selection_window(
+            terminal.backend_mut(),
+            &mut selection_until,
+            Instant::now(),
+        )? {
+            app.set_mouse_selection_mode(false);
+            app.status = "mouse scrolling restored".into();
+        }
         selected_slot = normalize_selected_slot(app, selected_slot);
         app.set_selected_agent(selected_slot);
         if let Some(events) = &events {
@@ -2399,6 +2770,46 @@ fn run_terminal(
                 match event {
                     Ok(event) => {
                         match &event {
+                            AgentEvent::RosterUpdated { update } => match update {
+                                codeswarm_core::RosterUpdate::Added { slot, identity, .. }
+                                    if pending_owner.as_ref().is_some_and(|owner| {
+                                        owner.eq_ignore_ascii_case(identity)
+                                    }) && !pending_owner_requested =>
+                                {
+                                    pending_owner_requested = true;
+                                    if let Some(controls) = &controls
+                                        && controls.send(AdapterControl::Promote(*slot)).is_err()
+                                    {
+                                        app.status =
+                                            "new owner started but transfer could not be queued"
+                                                .into();
+                                    }
+                                }
+                                codeswarm_core::RosterUpdate::Promoted { from } => {
+                                    if pending_owner_requested {
+                                        pending_owner = None;
+                                        pending_owner_requested = false;
+                                    }
+                                    if selected_slot == Some(*from) {
+                                        selected_slot = Some(0);
+                                    } else if selected_slot == Some(0) {
+                                        selected_slot = Some(*from);
+                                    }
+                                }
+                                codeswarm_core::RosterUpdate::Swapped { first, second } => {
+                                    if selected_slot == Some(*first) {
+                                        selected_slot = Some(*second);
+                                    } else if selected_slot == Some(*second) {
+                                        selected_slot = Some(*first);
+                                    }
+                                }
+                                codeswarm_core::RosterUpdate::Rejected { .. } => {
+                                    config_reconcile_pending = false;
+                                    pending_owner = None;
+                                    pending_owner_requested = false;
+                                }
+                                _ => {}
+                            },
                             AgentEvent::Text { .. }
                             | AgentEvent::Thought { .. }
                             | AgentEvent::Tool { .. }
@@ -2409,41 +2820,19 @@ fn run_terminal(
                                 turn_active = false;
                                 cancel_requested_at = None;
                             }
-                            AgentEvent::Ready { slot, .. } => {
-                                pending_adds.remove(slot);
-                                if pending_owner == Some(*slot) && !pending_owner_requested {
-                                    pending_owner_requested = true;
-                                    if let Some(controls) = &controls {
-                                        if controls.send(AdapterControl::Promote(*slot)).is_ok() {
-                                            app.status = format!(
-                                                "agent {} is ready; transferring ownership",
-                                                slot
-                                            );
-                                        } else {
-                                            app.status =
-                                                "new owner started but transfer could not be queued"
-                                                    .into();
-                                        }
-                                    }
-                                } else if *slot == 0
-                                    && pending_owner_requested
-                                    && let Some(promoted_slot) = pending_owner.take()
-                                {
-                                    pending_owner_requested = false;
-                                    if app.promote_agent(promoted_slot) {
-                                        app.status = "new owner is active".into();
-                                    }
+                            AgentEvent::Ready { slot, capabilities } => {
+                                if capabilities.supports_modes {
+                                    mode_capable_slots.insert(*slot);
+                                } else {
+                                    mode_capable_slots.remove(slot);
                                 }
                             }
-                            AgentEvent::Failed { .. } => {}
+                            AgentEvent::Failed { slot, .. } => {
+                                mode_catalog_slots.remove(slot);
+                                mode_capable_slots.remove(slot);
+                            }
                             AgentEvent::ModesReplaced { slot, .. } => {
-                                if app.mode() == "Auto pilot"
-                                    && synced_mode_slots.insert(*slot)
-                                    && let Some(controls) = &controls
-                                {
-                                    let _ = controls
-                                        .send(AdapterControl::SetMode("full-access".into()));
-                                }
+                                mode_catalog_slots.insert(*slot);
                             }
                             AgentEvent::ModeUpdated { .. }
                             | AgentEvent::CommandsReplaced { .. }
@@ -2453,7 +2842,10 @@ fn run_terminal(
                             pending_permission = Some((*slot, request.id.clone()));
                             app.terminal_alert(true);
                         }
-                        if let AgentEvent::TurnComplete { .. } = &event {
+                        if matches!(
+                            &event,
+                            AgentEvent::TurnComplete { .. } | AgentEvent::Failed { .. }
+                        ) {
                             pending_permission = None;
                             app.clear_terminal_alerts();
                         }
@@ -2468,6 +2860,58 @@ fn run_terminal(
                             }
                         }
                         app.apply_event(&event);
+                        if matches!(
+                            &event,
+                            AgentEvent::ModesReplaced { .. } | AgentEvent::ModeUpdated { .. }
+                        ) {
+                            let active_slots = app
+                                .active_roster_slots()
+                                .into_iter()
+                                .filter(|slot| mode_capable_slots.contains(slot))
+                                .collect::<Vec<_>>();
+                            let desired = app.mode_policy().map(canonical_mode_policy);
+                            let current = app.current_mode_policy();
+                            if current == desired {
+                                mode_sync_in_flight = None;
+                            } else if !active_slots.is_empty()
+                                && active_slots
+                                    .iter()
+                                    .all(|active| mode_catalog_slots.contains(active))
+                                && let Some(policy) = desired
+                                && mode_sync_in_flight.as_deref() != Some(policy.as_str())
+                                && let Some(controls) = &controls
+                                && controls
+                                    .send(AdapterControl::SetMode(policy.clone()))
+                                    .is_ok()
+                            {
+                                mode_sync_in_flight = Some(policy);
+                            }
+                        }
+                        if matches!(&event, AgentEvent::RosterUpdated { .. })
+                            && config_reconcile_pending
+                            && let Some(controls) = &controls
+                        {
+                            match reconcile_config_roster(app, controls, &mut pending_owner) {
+                                Ok(true) => {
+                                    config_reconcile_pending = false;
+                                    let roster = app.config_roster_identities();
+                                    match save_roster(&roster) {
+                                        Ok(()) => {
+                                            app.mark_config_roster_saved();
+                                            app.status = "roster saved".into();
+                                        }
+                                        Err(error) => {
+                                            app.status = format!("unable to save roster: {error}");
+                                        }
+                                    }
+                                }
+                                Ok(false) => {}
+                                Err(error) => {
+                                    config_reconcile_pending = false;
+                                    app.status = format!("unable to apply roster: {error}");
+                                }
+                            }
+                        }
                         if matches!(&event, AgentEvent::Permission { .. })
                             && app.should_notify_system()
                         {
@@ -2497,31 +2941,18 @@ fn run_terminal(
                         }
                     }
                     Err(error) => {
-                        let failed_owner_slot = pending_owner.take();
-                        if let Some(slot) = failed_owner_slot {
-                            app.remove_agent(slot);
-                        }
-                        pending_owner_requested = false;
-                        for slot in std::mem::take(&mut pending_adds) {
-                            app.remove_agent(slot);
-                        }
-                        if let Some(slot) = failed_owner_slot
-                            && let Some(controls) = &controls
-                        {
-                            // If promotion failed after the adapter started,
-                            // remove that appended slot from the coordinator
-                            // so a failed config transaction cannot leak a
-                            // live process into the next turn.
-                            let _ = controls.send(AdapterControl::Drop(slot));
-                        }
                         if let Some(log) = &event_log {
                             let _ = log.flush();
                         }
                         turn_active = false;
                         cancel_requested_at = None;
                         pending_permission = None;
-                        let active_agent = app.active_agent.clone();
-                        app.set_header(active_agent, format!("error: {error}"));
+                        app.clear_terminal_alerts();
+                        mode_sync_in_flight = None;
+                        if app.failed_agent().is_none() {
+                            let active_agent = app.active_agent.clone();
+                            app.set_header(active_agent, format!("error: {error}"));
+                        }
                     }
                 }
             }
@@ -2553,6 +2984,15 @@ fn run_terminal(
             }
             Event::FocusLost => {
                 app.set_terminal_focused(false);
+                continue;
+            }
+            Event::Mouse(mouse) if mouse_scroll_delta(mouse.kind).is_some() => {
+                let _ = apply_mouse_scroll(
+                    app,
+                    mouse.kind,
+                    frame_area.width as usize,
+                    app.content_height(frame_area.height as usize),
+                );
                 continue;
             }
             Event::Mouse(_) if app.path_picker_visible() => {
@@ -2604,6 +3044,19 @@ fn run_terminal(
                         _ => None,
                     };
                     if let Some(config_key) = config_key {
+                        if config_key == ConfigKey::Save
+                            && app.config_roster_dirty()
+                            && let Err(error) = validate_config_roster(app)
+                        {
+                            app.status = error;
+                            continue;
+                        }
+                        if config_key == ConfigKey::Save
+                            && let Err(error) = save_ui_preferences(app)
+                        {
+                            app.status = format!("unable to save preferences: {error}");
+                            continue;
+                        }
                         let config_action = app.handle_config_key(config_key);
                         if config_action == ConfigAction::Cancel {
                             continue;
@@ -2611,39 +3064,38 @@ fn run_terminal(
                         if config_action != ConfigAction::Save {
                             continue;
                         }
-                        if let Err(error) = save_ui_preferences(app) {
-                            app.status = format!("unable to save preferences: {error}");
-                        }
                         if app.config_roster_dirty() {
                             let roster = app.config_roster_identities();
-                            let save_result = save_roster(&roster);
-                            let reconcile = if turn_active {
-                                Ok(())
-                            } else {
-                                controls.as_ref().map_or_else(
-                                    || Ok(()),
-                                    |controls| {
-                                        reconcile_config_roster(
-                                            app,
-                                            controls,
-                                            &mut pending_adds,
-                                            &mut pending_owner,
-                                        )
+                            if turn_active || controls.is_none() {
+                                match save_roster(&roster) {
+                                    Ok(()) => {
+                                        app.mark_config_roster_saved();
+                                        app.status = "roster saved for the next launch".into();
+                                    }
+                                    Err(error) => {
+                                        app.status = format!("unable to save roster: {error}");
+                                    }
+                                }
+                            } else if let Some(controls) = &controls {
+                                config_reconcile_pending = true;
+                                match reconcile_config_roster(app, controls, &mut pending_owner) {
+                                    Ok(true) => match save_roster(&roster) {
+                                        Ok(()) => {
+                                            config_reconcile_pending = false;
+                                            app.mark_config_roster_saved();
+                                            app.status = "roster saved".into();
+                                        }
+                                        Err(error) => {
+                                            config_reconcile_pending = false;
+                                            app.status = format!("unable to save roster: {error}");
+                                        }
                                     },
-                                )
-                            };
-                            if let Err(error) = save_result {
-                                app.status = format!("unable to save roster: {error}");
-                            } else if let Err(error) = reconcile {
-                                app.mark_config_roster_saved();
-                                app.status = format!("unable to apply roster: {error}");
-                            } else {
-                                app.mark_config_roster_saved();
-                                app.status = if turn_active {
-                                    "roster saved for the next launch".into()
-                                } else {
-                                    "roster saved".into()
-                                };
+                                    Ok(false) => app.status = "applying roster changes".into(),
+                                    Err(error) => {
+                                        config_reconcile_pending = false;
+                                        app.status = format!("unable to apply roster: {error}");
+                                    }
+                                }
                             }
                         }
                         if let Some(mode) = app.take_requested_mode()
@@ -2651,7 +3103,7 @@ fn run_terminal(
                         {
                             let _ = controls.send(AdapterControl::SetMode(mode));
                         }
-                        if app.config_collaboration_changed()
+                        if app.take_config_collaboration_changed()
                             && let Some(controls) = &controls
                         {
                             let _ = controls.send(AdapterControl::SetStrategy(
@@ -2706,6 +3158,13 @@ fn run_terminal(
                             app.status = "queue empty".into();
                         }
                     }
+                    KeyCode::Char('o') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        match app.toggle_focused_detail() {
+                            Some(true) => app.status = "detail closed".into(),
+                            Some(false) => app.status = "detail opened".into(),
+                            None => app.status = "no detail to open".into(),
+                        }
+                    }
                     KeyCode::Up if app.path_picker_visible() => {
                         let _ = app.handle_path_picker_key(TuiKey::Up);
                     }
@@ -2724,6 +3183,43 @@ fn run_terminal(
                         if app.move_queue_selection(1).is_some() {
                             app.status = "selected next queued prompt".into();
                         }
+                    }
+                    KeyCode::PageUp => app.scroll_by(
+                        -(interaction_height.saturating_sub(1) as isize),
+                        size.width as usize,
+                        app.content_height(interaction_height),
+                    ),
+                    KeyCode::PageDown => app.scroll_by(
+                        interaction_height.saturating_sub(1) as isize,
+                        size.width as usize,
+                        app.content_height(interaction_height),
+                    ),
+                    KeyCode::Down if key.modifiers.contains(KeyModifiers::CONTROL) => app
+                        .scroll_by(
+                            3,
+                            size.width as usize,
+                            app.content_height(interaction_height),
+                        ),
+                    KeyCode::Up if key.modifiers.contains(KeyModifiers::CONTROL) => app.scroll_by(
+                        -3,
+                        size.width as usize,
+                        app.content_height(interaction_height),
+                    ),
+                    KeyCode::Down if app.prompt.is_empty() => {
+                        let _ = apply_navigation_scroll(
+                            app,
+                            KeyCode::Down,
+                            size.width as usize,
+                            app.content_height(interaction_height),
+                        );
+                    }
+                    KeyCode::Up if app.prompt.is_empty() => {
+                        let _ = apply_navigation_scroll(
+                            app,
+                            KeyCode::Up,
+                            size.width as usize,
+                            app.content_height(interaction_height),
+                        );
                     }
                     KeyCode::Down => {
                         if matches!(
@@ -2754,14 +3250,11 @@ fn run_terminal(
                     }
                     KeyCode::Tab => {
                         let completion_token = app.prompt.split_whitespace().last().unwrap_or("");
-                        if completion_token.starts_with('/') || completion_token.starts_with('@') {
-                            if let PromptAction::Completion { index, total, .. } =
+                        if (completion_token.starts_with('/') || completion_token.starts_with('@'))
+                            && let PromptAction::Completion { index, total, .. } =
                                 app.handle_prompt_input(Input::from(key))
-                            {
-                                app.status = format!("command completion {}/{}", index + 1, total);
-                            }
-                        } else if app.toggle_focused_detail().is_some() {
-                            app.status = "detail toggled".into();
+                        {
+                            app.status = format!("command completion {}/{}", index + 1, total);
                         }
                     }
                     KeyCode::Char('?') if app.prompt.is_empty() => {
@@ -2867,23 +3360,22 @@ fn run_terminal(
                                             app.status = "add unavailable in solo session".into();
                                             continue;
                                         };
-                                        let Some(agent_spec) = resolve_live_agent_spec(&spec)
+                                        let Some((agent_spec, identity)) =
+                                            resolve_live_agent_spec(&spec)
                                         else {
                                             app.status =
                                                 "usage: /add AGENT, agy:COMMAND, or acp:COMMAND"
                                                     .into();
                                             continue;
                                         };
-                                        let slot = app.agent_count();
-                                        let name = match &agent_spec {
-                                            AgentSpec::Agy(command) | AgentSpec::Acp(command) => {
-                                                display_agent_name(command)
-                                            }
-                                        };
-                                        app.set_agent_name(slot, name);
-                                        if controls.send(AdapterControl::Add(agent_spec)).is_ok() {
-                                            pending_adds.insert(slot);
-                                            app.status = format!("adding agent {slot}");
+                                        if controls
+                                            .send(AdapterControl::Add {
+                                                spec: agent_spec,
+                                                identity,
+                                            })
+                                            .is_ok()
+                                        {
+                                            app.status = "adding agent".into();
                                         } else {
                                             app.status = "unable to add agent".into();
                                         }
@@ -2892,7 +3384,6 @@ fn run_terminal(
                                         if let Some(slot) = app.failed_agent()
                                             && let Some(controls) = &controls
                                         {
-                                            app.mark_agent_reloaded(slot);
                                             let _ = controls.send(AdapterControl::Reload(slot));
                                         } else {
                                             app.status = "no crashed agent to reload".into();
@@ -2904,7 +3395,7 @@ fn run_terminal(
                                                 "owner cannot be dropped; use /close".into();
                                         } else if let Some(controls) = &controls {
                                             if controls.send(AdapterControl::Drop(slot)).is_ok() {
-                                                app.mark_agent_dropped(slot);
+                                                app.status = format!("dropping agent {slot}");
                                             } else {
                                                 app.status = "unable to drop agent".into();
                                             }
@@ -2917,11 +3408,7 @@ fn run_terminal(
                                             app.status = "agent 0 is already the owner".into();
                                         } else if let Some(controls) = &controls {
                                             if controls.send(AdapterControl::Promote(slot)).is_ok()
-                                                && app.promote_agent(slot)
                                             {
-                                                if selected_slot == Some(slot) {
-                                                    selected_slot = Some(0);
-                                                }
                                                 app.status = format!("promoting agent {slot}");
                                             } else {
                                                 app.status = "unable to promote agent".into();
@@ -2936,13 +3423,7 @@ fn run_terminal(
                                             if controls
                                                 .send(AdapterControl::Swap(first, second))
                                                 .is_ok()
-                                                && app.swap_agents(first, second)
                                             {
-                                                if selected_slot == Some(first) {
-                                                    selected_slot = Some(second);
-                                                } else if selected_slot == Some(second) {
-                                                    selected_slot = Some(first);
-                                                }
                                                 app.status =
                                                     format!("swapping agents {first} and {second}");
                                             } else {
@@ -2952,16 +3433,38 @@ fn run_terminal(
                                             app.status = "swap unavailable in solo session".into();
                                         }
                                     }
+                                    LocalCommand::SelectAgent(slot) => {
+                                        if app.active_roster_slots().contains(&slot) {
+                                            selected_slot = Some(slot);
+                                            app.set_selected_agent(selected_slot);
+                                            app.status =
+                                                format!("next message → {}", app.agent_name(slot));
+                                        } else {
+                                            app.status = format!("agent {slot} is unavailable");
+                                        }
+                                    }
+                                    LocalCommand::SelectText => {
+                                        execute!(terminal.backend_mut(), DisableMouseCapture)?;
+                                        selection_until =
+                                            Some(Instant::now() + Duration::from_secs(15));
+                                        app.set_mouse_selection_mode(true);
+                                        app.status = "text selection enabled for 15 seconds".into();
+                                    }
                                     LocalCommand::Drop => {
                                         if let Some(slot) = app.failed_agent()
                                             && let Some(controls) = &controls
                                         {
+                                            if slot == 0 {
+                                                app.status =
+                                                    "owner cannot be dropped; use /close".into();
+                                                continue;
+                                            }
                                             if selected_slot.is_none() {
                                                 let _ = controls.send(AdapterControl::Stop);
                                                 return Ok(());
                                             }
                                             let _ = controls.send(AdapterControl::Drop(slot));
-                                            app.mark_agent_dropped(slot);
+                                            app.status = format!("dropping agent {slot}");
                                         } else {
                                             app.status = "no crashed agent to drop".into();
                                         }
@@ -3105,14 +3608,37 @@ fn session_metadata_path_for(project_root: &Path) -> PathBuf {
         .join("session.json")
 }
 
-fn load_owner_session_id(cwd: &Path, owner_name: &str) -> Option<String> {
-    load_owner_session_id_from(&session_metadata_path_for(cwd), cwd, owner_name)
+fn legacy_project_path_key(project_root: &Path) -> String {
+    project_root
+        .canonicalize()
+        .unwrap_or_else(|_| project_root.to_path_buf())
+        .to_string_lossy()
+        .trim_start_matches('/')
+        .replace('/', "-")
+}
+
+fn session_metadata_candidates(project_root: &Path) -> Vec<PathBuf> {
+    vec![
+        session_metadata_path_for(project_root),
+        state_directory()
+            .join("sessions")
+            .join(legacy_project_path_key(project_root))
+            .join("session.json"),
+        state_directory().join("session.json"),
+    ]
+}
+
+fn load_owner_session_id(cwd: &Path, owner_name: &str, owner_identity: &str) -> Option<String> {
+    session_metadata_candidates(cwd)
+        .into_iter()
+        .find_map(|path| load_owner_session_id_from(&path, cwd, owner_name, owner_identity))
 }
 
 fn load_owner_session_id_from(
     metadata_path: &Path,
     cwd: &Path,
     owner_name: &str,
+    owner_identity: &str,
 ) -> Option<String> {
     let loaded = SessionMetadataStore::open(metadata_path).read().ok()??;
     let stored_cwd = loaded.get("cwd").and_then(serde_json::Value::as_str)?;
@@ -3130,7 +3656,10 @@ fn load_owner_session_id_from(
     let owner_matches = ["owner", "agent", "agent_identity"]
         .into_iter()
         .filter_map(|key| loaded.get(key).and_then(serde_json::Value::as_str))
-        .any(|stored_owner| stored_owner.eq_ignore_ascii_case(owner_name));
+        .any(|stored_owner| {
+            stored_owner.eq_ignore_ascii_case(owner_name)
+                || stored_owner.eq_ignore_ascii_case(owner_identity)
+        });
     if !owner_matches {
         return None;
     }
@@ -3178,11 +3707,38 @@ fn prompt_history_path(project_root: &Path) -> Option<PathBuf> {
         .map(|root| project_prompt_history_path(&root, project_root))
 }
 
+fn legacy_prompt_history_path(project_root: &Path) -> Option<PathBuf> {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+        .map(|root| {
+            root.join("codeswarm")
+                .join(legacy_project_path_key(project_root))
+                .join("prompt_history.jsonl")
+        })
+}
+
 fn load_prompt_history(project_root: &Path) -> Vec<String> {
-    let Some(path) = prompt_history_path(project_root) else {
+    let Some(current) = prompt_history_path(project_root) else {
         return Vec::new();
     };
-    history::read(path).unwrap_or_default()
+    let Some(legacy) = legacy_prompt_history_path(project_root) else {
+        return history::read(current).unwrap_or_default();
+    };
+    load_prompt_history_from(&current, &legacy)
+}
+
+fn load_prompt_history_from(current: &Path, legacy: &Path) -> Vec<String> {
+    if current.exists() {
+        return history::read(current).unwrap_or_default();
+    }
+    let entries = history::read(legacy).unwrap_or_default();
+    for entry in &entries {
+        if history::append(current, entry).is_err() {
+            break;
+        }
+    }
+    entries
 }
 
 fn append_prompt_history(prompt: &str, project_root: &Path) {
@@ -3203,11 +3759,14 @@ fn notify_turn_complete(agent: &str) {
         }
         #[cfg(target_os = "macos")]
         {
-            let message = format!(
-                "display notification \"{agent} finished a turn\" with title \"CodeSwarm\""
-            );
+            let message = format!("{agent} finished a turn");
             let _ = std::process::Command::new("osascript")
-                .args(["-e", &message])
+                .args([
+                    "-e",
+                    "on run argv\ndisplay notification (item 1 of argv) with title \"CodeSwarm\"\nend run",
+                    "--",
+                    &message,
+                ])
                 .status();
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -3234,10 +3793,13 @@ fn notify_permission_request(agent: &str) {
         }
         #[cfg(target_os = "macos")]
         {
-            let escaped = message.replace('"', "\\\"");
-            let script = format!("display notification \"{escaped}\" with title \"CodeSwarm\"");
             let _ = std::process::Command::new("osascript")
-                .args(["-e", &script])
+                .args([
+                    "-e",
+                    "on run argv\ndisplay notification (item 1 of argv) with title \"CodeSwarm\"\nend run",
+                    "--",
+                    &message,
+                ])
                 .status();
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -3250,21 +3812,85 @@ fn notify_permission_request(agent: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        AdapterControl, AgentSpec, Launch, apply_notification_preferences,
-        bare_launch_from_settings, consume_one_shot_route, dispatch_permission_action,
-        dispatch_queued_prompt, interaction_height, normalize_arguments, normalize_selected_slot,
-        parse_launch, prepare_launch_arguments, project_dir_argument, project_prompt_history_path,
-        reconcile_config_roster, resume_launch_from_metadata, run_relay_sequence_with_controls,
-        sanitize_direct_event, session_metadata_path_for, standalone_session_metadata,
-        terminal_capture_enabled_for, validate_project_directory,
+        AdapterControl, AgentSpec, Launch, apply_mouse_scroll, apply_navigation_scroll,
+        apply_notification_preferences, bare_launch_from_settings, consume_one_shot_route,
+        dispatch_permission_action, dispatch_queued_prompt, interaction_height,
+        load_prompt_history_from, load_session_metadata_candidates, mouse_scroll_delta,
+        normalize_arguments, normalize_selected_slot, parse_launch, prepare_launch_arguments,
+        program_available, project_dir_argument, project_prompt_history_path,
+        reconcile_config_roster, restore_mouse_after_selection_window, resume_launch_from_metadata,
+        run_relay_sequence_with_controls, sanitize_direct_event, session_metadata_path_for,
+        standalone_session_metadata, terminal_capture_enabled_for, validate_project_directory,
     };
-    use codeswarm_adapters::{AdapterHost, AdapterResult, RelayHost, ScriptedAdapter};
+    use async_trait::async_trait;
+    use codeswarm_adapters::{
+        AdapterHost, AdapterResult, AgentAdapter, RelayHost, ScriptedAdapter,
+    };
     use codeswarm_core::persistence::{SessionMetadata, SessionMetadataStore};
     use codeswarm_core::{AgentCapabilities, AgentEvent, PermissionAnswer};
-    use codeswarm_tui::{PermissionAction, QueuedPrompt, StoreAgent};
-    use std::collections::BTreeSet;
+    use codeswarm_tui::{App, PermissionAction, QueuedPrompt, StoreAgent};
+    use crossterm::event::{KeyCode, MouseEventKind};
     use std::ffi::OsStr;
     use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    #[derive(Debug)]
+    struct YieldingAdapter {
+        slot: usize,
+        yielded: bool,
+        events: std::collections::VecDeque<AgentEvent>,
+    }
+
+    #[async_trait]
+    impl AgentAdapter for YieldingAdapter {
+        fn slot(&self) -> usize {
+            self.slot
+        }
+
+        fn capabilities(&self) -> AgentCapabilities {
+            AgentCapabilities::default()
+        }
+
+        async fn start(&mut self) -> AdapterResult<()> {
+            Ok(())
+        }
+
+        async fn send_prompt(&mut self, _prompt: String) -> AdapterResult<()> {
+            Ok(())
+        }
+
+        async fn cancel(&mut self) -> AdapterResult<bool> {
+            Ok(true)
+        }
+
+        async fn answer_permission(
+            &mut self,
+            _request_id: String,
+            _answer: PermissionAnswer,
+        ) -> AdapterResult<()> {
+            Ok(())
+        }
+
+        async fn set_mode(&mut self, _mode: String) -> AdapterResult<()> {
+            Ok(())
+        }
+
+        async fn reload(&mut self) -> AdapterResult<()> {
+            Ok(())
+        }
+
+        async fn stop(&mut self) -> AdapterResult<()> {
+            Ok(())
+        }
+
+        async fn next_event(&mut self) -> Option<AdapterResult<AgentEvent>> {
+            if !self.yielded {
+                self.yielded = true;
+                tokio::task::yield_now().await;
+            }
+            self.events.pop_front().map(Ok)
+        }
+    }
 
     #[test]
     fn terminal_capture_stays_disabled_for_multiplexers_when_tmux_is_stripped() {
@@ -3288,6 +3914,136 @@ mod tests {
             Some(OsStr::new("xterm-256color")),
             None,
         ));
+    }
+
+    #[test]
+    fn mouse_wheel_maps_to_bounded_transcript_steps() {
+        assert_eq!(mouse_scroll_delta(MouseEventKind::ScrollUp), Some(-3));
+        assert_eq!(mouse_scroll_delta(MouseEventKind::ScrollDown), Some(3));
+        assert_eq!(mouse_scroll_delta(MouseEventKind::Moved), None);
+    }
+
+    #[test]
+    fn mouse_capture_enables_wheel_and_footer_click_events() {
+        let mut output = Vec::new();
+        crossterm::execute!(&mut output, crossterm::event::EnableMouseCapture)
+            .expect("enable mouse capture");
+        let enabled = String::from_utf8(output.clone()).expect("terminal sequence");
+        assert!(enabled.contains("?1000h"), "sequence={enabled:?}");
+
+        output.clear();
+        crossterm::execute!(&mut output, crossterm::event::DisableMouseCapture)
+            .expect("disable mouse capture");
+        let disabled = String::from_utf8(output).expect("terminal sequence");
+        assert!(disabled.contains("?1000l"), "sequence={disabled:?}");
+    }
+
+    #[test]
+    fn selection_window_restores_mouse_capture_automatically() {
+        let now = Instant::now();
+        let mut deadline = Some(now - Duration::from_millis(1));
+        let mut output = Vec::new();
+        assert!(
+            restore_mouse_after_selection_window(&mut output, &mut deadline, now)
+                .expect("restore capture")
+        );
+        assert!(deadline.is_none());
+        let sequence = String::from_utf8(output).expect("terminal sequence");
+        assert!(sequence.contains("?1000h"), "sequence={sequence:?}");
+
+        let mut future = Some(now + Duration::from_secs(1));
+        let mut untouched = Vec::new();
+        assert!(
+            !restore_mouse_after_selection_window(&mut untouched, &mut future, now)
+                .expect("keep selection window")
+        );
+        assert!(untouched.is_empty());
+        assert!(future.is_some());
+    }
+
+    #[test]
+    fn wheel_event_moves_the_real_transcript_viewport() {
+        let mut app = App::default();
+        app.transcript.append(
+            codeswarm_transcript::BlockKind::Agent,
+            (0..300)
+                .map(|index| format!("word{index}"))
+                .collect::<Vec<_>>()
+                .join(" "),
+            false,
+        );
+        app.follow_tail(40, 4);
+        let tail = app.scroll_y;
+        assert!(tail > 0);
+        assert!(apply_mouse_scroll(
+            &mut app,
+            MouseEventKind::ScrollUp,
+            40,
+            4
+        ));
+        assert_eq!(app.scroll_y, tail - 3);
+        assert!(!app.follow_tail);
+        let scrolled = app.scroll_y;
+        assert!(!apply_mouse_scroll(&mut app, MouseEventKind::Moved, 40, 4));
+        assert_eq!(app.scroll_y, scrolled);
+    }
+
+    #[test]
+    fn arrow_fallback_moves_the_real_transcript_viewport() {
+        let mut app = App::default();
+        app.transcript.append(
+            codeswarm_transcript::BlockKind::Agent,
+            (0..300)
+                .map(|index| format!("word{index}"))
+                .collect::<Vec<_>>()
+                .join(" "),
+            false,
+        );
+        app.follow_tail(40, 4);
+        let tail = app.scroll_y;
+        assert!(apply_navigation_scroll(&mut app, KeyCode::Up, 40, 4));
+        assert_eq!(app.scroll_y, tail - 1);
+        assert!(!app.follow_tail);
+        assert!(!apply_navigation_scroll(
+            &mut app,
+            KeyCode::Char('x'),
+            40,
+            4
+        ));
+        assert_eq!(app.scroll_y, tail - 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executable_detection_does_not_run_or_print_the_detected_program() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root =
+            std::env::temp_dir().join(format!("codeswarm-detection-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("test path");
+        let marker = root.join("was-run");
+        let executable = root.join("noisy-agent");
+        std::fs::write(
+            &executable,
+            format!(
+                "#!/bin/sh\necho /a/leaked/path\ntouch {}\n",
+                marker.display()
+            ),
+        )
+        .expect("fake executable");
+        let mut permissions = std::fs::metadata(&executable)
+            .expect("metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&executable, permissions).expect("executable permissions");
+
+        assert!(program_available("noisy-agent", Some(root.as_os_str())));
+        assert!(
+            !marker.exists(),
+            "availability detection executed the agent"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -3450,6 +4206,47 @@ mod tests {
     }
 
     #[test]
+    fn legacy_prompt_history_is_migrated_before_new_entries_are_appended() {
+        let root = std::env::temp_dir().join(format!(
+            "codeswarm-history-migration-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let current = root.join("new/prompt_history.jsonl");
+        let legacy = root.join("old/prompt_history.jsonl");
+        codeswarm_core::history::append(&legacy, "first").expect("legacy first");
+        codeswarm_core::history::append(&legacy, "second").expect("legacy second");
+        assert_eq!(
+            load_prompt_history_from(&current, &legacy),
+            ["first", "second"]
+        );
+        codeswarm_core::history::append(&current, "third").expect("new prompt");
+        assert_eq!(
+            load_prompt_history_from(&current, &legacy),
+            ["first", "second", "third"]
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn malformed_current_metadata_does_not_fall_back_to_stale_legacy_state() {
+        let root = std::env::temp_dir().join(format!(
+            "codeswarm-metadata-candidates-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("metadata root");
+        let current = root.join("current.json");
+        let legacy = root.join("legacy.json");
+        std::fs::write(&current, "not json").expect("corrupt current");
+        SessionMetadataStore::open(&legacy)
+            .write(&SessionMetadata::new(serde_json::Map::new()))
+            .expect("legacy metadata");
+        assert!(load_session_metadata_candidates([current, legacy]).is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn direct_catalog_commands_keep_stable_builtin_identity() {
         assert_eq!(
             super::catalog_identity_for_command("agy"),
@@ -3501,6 +4298,7 @@ mod tests {
             PathBuf::from("/tmp/codeswarm-project").as_path(),
             "Custom agent",
             "custom.example",
+            "custom-agent --stdio",
             &adapter,
         );
         assert_eq!(
@@ -3517,6 +4315,42 @@ mod tests {
             Some(&serde_json::json!(true))
         );
         assert!(metadata.get("owner_session_id").is_none());
+    }
+
+    #[test]
+    fn custom_acp_session_resumes_from_its_persisted_launch_spec() {
+        let root =
+            std::env::temp_dir().join(format!("codeswarm-custom-resume-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("project root");
+        let metadata = SessionMetadata::new(
+            serde_json::json!({
+                "cwd": root.display().to_string(),
+                "roster": ["my-agent --stdio"],
+                "owner": "my-agent",
+                "agent_identity": "my-agent --stdio",
+                "agent_supports_load_session": true,
+                "owner_session_id": "provider-session",
+                "roster_launch_specs": [
+                    {"protocol": "acp", "command": "my-agent --stdio"}
+                ]
+            })
+            .as_object()
+            .expect("metadata object")
+            .clone(),
+        );
+        assert!(matches!(
+            resume_launch_from_metadata(&metadata, &root, "{}"),
+            Ok(Launch::Roster {
+                specs,
+                identities,
+                owner_session_id: Some(session_id),
+                ..
+            }) if specs == [AgentSpec::Acp("my-agent --stdio".into())]
+                && identities == ["my-agent --stdio"]
+                && session_id == "provider-session"
+        ));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -3537,7 +4371,7 @@ mod tests {
             .write(&codeswarm_core::persistence::SessionMetadata::new(data))
             .expect("write metadata");
         assert_eq!(
-            super::load_owner_session_id_from(&metadata_path, &root, "Codex"),
+            super::load_owner_session_id_from(&metadata_path, &root, "Codex", "openai.com"),
             Some("session-42".into())
         );
         let _ = std::fs::remove_dir_all(root);
@@ -3570,7 +4404,7 @@ mod tests {
             .write(&SessionMetadata::new(data))
             .expect("write metadata");
         assert_eq!(
-            super::load_owner_session_id_from(&metadata_path, &root, "Gemini"),
+            super::load_owner_session_id_from(&metadata_path, &root, "Gemini", "geminicli.com",),
             None
         );
         let _ = std::fs::remove_dir_all(root);
@@ -3610,13 +4444,14 @@ mod tests {
     fn resolves_catalog_names_for_live_additions() {
         assert_eq!(
             super::resolve_live_agent_spec("codex"),
-            Some(AgentSpec::Acp(
-                "npx -y --package=@agentclientprotocol/codex-acp codex-acp".into()
+            Some((
+                AgentSpec::Acp("npx -y --package=@agentclientprotocol/codex-acp codex-acp".into()),
+                "openai.com".into()
             ))
         );
         assert_eq!(
             super::resolve_live_agent_spec("agy:custom-agent"),
-            Some(AgentSpec::Agy("custom-agent".into()))
+            Some((AgentSpec::Agy("custom-agent".into()), "custom-agent".into()))
         );
     }
 
@@ -3638,6 +4473,8 @@ mod tests {
         let mut app = codeswarm_tui::App::default();
         app.set_agent_name(0, "Claude");
         app.set_agent_name(1, "Codex");
+        app.set_agent_identity(0, "anthropic.com");
+        app.set_agent_identity(1, "openai.com");
         app.set_config_agents(vec![StoreAgent {
             identity: "openai.com".into(),
             name: "Codex".into(),
@@ -3647,16 +4484,52 @@ mod tests {
             selected: true,
         }]);
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-        let mut pending = BTreeSet::new();
         let mut pending_owner = None;
-        reconcile_config_roster(&mut app, &sender, &mut pending, &mut pending_owner)
-            .expect("reconcile");
+        assert!(
+            !reconcile_config_roster(&mut app, &sender, &mut pending_owner).expect("reconcile")
+        );
         assert!(matches!(
             receiver.try_recv(),
             Ok(AdapterControl::Promote(1))
         ));
-        assert_eq!(app.agent_name(0), "Codex");
-        assert_eq!(app.active_roster_slots(), vec![0]);
+        assert_eq!(app.agent_name(0), "Claude");
+        assert_eq!(app.active_roster_slots(), vec![0, 1]);
+    }
+
+    #[test]
+    fn config_roster_reconciliation_uses_identity_for_duplicate_names() {
+        let mut app = codeswarm_tui::App::default();
+        app.set_agent_name(0, "Reviewer");
+        app.set_agent_identity(0, "first.example");
+        app.set_agent_name(1, "Reviewer");
+        app.set_agent_identity(1, "second.example");
+        app.set_config_agents(vec![
+            StoreAgent {
+                identity: "second.example".into(),
+                name: "Reviewer".into(),
+                adapter: "ACP".into(),
+                command: "second-reviewer".into(),
+                available: true,
+                selected: true,
+            },
+            StoreAgent {
+                identity: "first.example".into(),
+                name: "Reviewer".into(),
+                adapter: "ACP".into(),
+                command: "first-reviewer".into(),
+                available: true,
+                selected: true,
+            },
+        ]);
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut pending_owner = None;
+        assert!(
+            !reconcile_config_roster(&mut app, &sender, &mut pending_owner).expect("reconcile")
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(AdapterControl::Promote(1))
+        ));
     }
 
     #[test]
@@ -3664,6 +4537,8 @@ mod tests {
         let mut app = codeswarm_tui::App::default();
         app.set_agent_name(0, "Claude");
         app.set_agent_name(1, "Gemini");
+        app.set_agent_identity(0, "anthropic.com");
+        app.set_agent_identity(1, "geminicli.com");
         app.set_config_agents(vec![StoreAgent {
             identity: "openai.com".into(),
             name: "Codex".into(),
@@ -3673,14 +4548,16 @@ mod tests {
             selected: true,
         }]);
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-        let mut pending = BTreeSet::new();
         let mut pending_owner = None;
-        reconcile_config_roster(&mut app, &sender, &mut pending, &mut pending_owner)
-            .expect("reconcile");
-        assert!(matches!(receiver.try_recv(), Ok(AdapterControl::Add(_))));
-        assert_eq!(pending_owner, Some(2));
-        assert!(pending.contains(&2));
-        assert_eq!(app.agent_name(2), "Codex");
+        assert!(
+            !reconcile_config_roster(&mut app, &sender, &mut pending_owner).expect("reconcile")
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(AdapterControl::Add { .. })
+        ));
+        assert_eq!(pending_owner.as_deref(), Some("openai.com"));
+        assert_eq!(app.agent_name(2), "Agent 2");
     }
 
     #[test]
@@ -3703,6 +4580,7 @@ mod tests {
                 prompt,
                 first_slot: 1,
                 max_rounds: 12,
+                ..
             }) if specs == [AgentSpec::Agy("agy".into()), AgentSpec::Acp("codex-acp".into())]
                 && prompt == Some("review the patch".into())
         ));
@@ -3751,7 +4629,7 @@ mod tests {
             bare_launch_from_settings(
                 r#"{"launcher":{"roster":"OPENAI.COM\nantigravity.google.com"}}"#
             ),
-            Launch::Roster { specs, prompt: None, first_slot: 0, max_rounds: 100 }
+            Launch::Roster { specs, prompt: None, first_slot: 0, max_rounds: 100, .. }
                 if specs == [
                     AgentSpec::Acp("npx -y --package=@agentclientprotocol/codex-acp codex-acp".into()),
                     AgentSpec::Agy("agy --dangerously-skip-permissions".into())
@@ -3863,6 +4741,67 @@ mod tests {
                 .map(|(slot, _)| *slot)
                 .collect::<Vec<_>>(),
             vec![0, 1]
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_mode_control_does_not_stop_after_the_first_agent() {
+        let first = YieldingAdapter {
+            slot: 0,
+            yielded: false,
+            events: [
+                AgentEvent::Text {
+                    slot: 0,
+                    text: "first response".into(),
+                },
+                AgentEvent::TurnComplete { slot: 0 },
+            ]
+            .into(),
+        };
+        let second = ScriptedAdapter::new(
+            1,
+            AgentCapabilities::default(),
+            [
+                AgentEvent::Text {
+                    slot: 1,
+                    text: "review response".into(),
+                },
+                AgentEvent::TurnComplete { slot: 1 },
+            ],
+        );
+        let mut relay = RelayHost::new(
+            vec![
+                AdapterHost::new(Box::new(first), None),
+                AdapterHost::new(Box::new(second), None),
+            ],
+            2,
+        )
+        .expect("relay");
+        relay.start().await.expect("start");
+        let (sender, _events) = std::sync::mpsc::channel::<AdapterResult<AgentEvent>>();
+        let (control_sender, mut controls) = tokio::sync::mpsc::unbounded_channel();
+        control_sender
+            .send(AdapterControl::SetMode("full-access".into()))
+            .expect("startup mode control");
+
+        let (stopping, deferred) = run_relay_sequence_with_controls(
+            &mut relay,
+            &mut controls,
+            &sender,
+            "initial task".into(),
+            0,
+        )
+        .await;
+
+        assert!(!stopping);
+        assert!(deferred.is_empty());
+        assert_eq!(
+            relay
+                .dispatches()
+                .iter()
+                .map(|(slot, _)| *slot)
+                .collect::<Vec<_>>(),
+            [0, 1]
         );
     }
 

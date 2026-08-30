@@ -10,6 +10,7 @@ description.workspace = true
 codeswarm-core = { version = "=0.6.43", path = "../codeswarm-core" }
 codeswarm-transcript = { version = "=0.6.43", path = "../codeswarm-transcript" }
 ratatui.workspace = true
+time.workspace = true
 tui-textarea-2 = { version = "0.13.2", default-features = false, features = ["ratatui", "crossterm"] }
 
 [lints]
