@@ -23,6 +23,7 @@ pub mod persistence;
 pub mod policy;
 pub mod relay;
 pub mod resources;
+pub mod session_archive;
 pub mod settings;
 pub mod trace;
 pub use adapters::*;
