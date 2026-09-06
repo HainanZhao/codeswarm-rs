@@ -25,6 +25,7 @@ pub mod relay;
 pub mod resources;
 pub mod settings;
 pub mod trace;
+pub mod workflow;
 pub use adapters::*;
 pub use relay::{Relay, RelayDecision};
 
